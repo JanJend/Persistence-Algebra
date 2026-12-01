@@ -27,8 +27,8 @@ SparseMatrix<index> sparse_from_dense(DenseMatrix& matrix){
     return result;
 }
 
-template <typename index>
-DenseMatrix from_sparse (SparseMatrix<index>& M) {
+template <typename index, typename Storage>
+DenseMatrix from_sparse (const SparseMatrix<index, Storage>& M) {
     DenseMatrix result(M.get_num_cols(), M.get_num_rows());
     result.data = vec<bitset>(M.get_num_cols(), bitset(M.get_num_rows()));
     for(int i = 0; i < M.get_num_cols(); i++){

@@ -16,9 +16,10 @@ int main() {
     static_assert(std::is_same_v<Grid::D, CoordinateDegree<int, 2>>);
     static_assert(std::is_same_v<Grid::Grid, std::array<vec<double>, 2>>);
 
-    const SparseMatrix<int> sparse(1, 1);
+    using Sparse = SparseMatrix<int, matrix_storage_t<Grid>>;
+    const Sparse sparse(1, 1);
     for (const auto& initialized : {Grid(), Grid(1, 1), Grid(1, 1, "Identity"),
-                                    Grid(1, vec<int>{0}), Grid(sparse), Grid(SparseMatrix<int>(1, 1))}) {
+                                    Grid(1, vec<int>{0}), Grid(sparse), Grid(Sparse(1, 1))}) {
         for (const auto& axis : initialized.grid_) assert(axis == vec<double>{0});
         for (const auto& degree : initialized.real_col_degrees()) assert((degree == GridD{0, 0}));
         for (const auto& degree : initialized.real_row_degrees()) assert((degree == GridD{0, 0}));
@@ -161,7 +162,8 @@ int main() {
     auto generated = free.submodule_generated_by(generator);
     assert(generated.get_num_cols() == 0 && generated.get_num_rows() == 1);
     assert((generated.real_row_degree(0) == GridD{1, 1}));
-    auto presented = generator.presentation_of_submodule(free);
+    // presentation_of_submodule consumes its object through graded_kernel().
+    auto presented = Grid(generator).presentation_of_submodule(free);
     assert(presented.get_num_cols() == 0 && presented.get_num_rows() == 1);
     auto at = free.submodule_generated_at({0.75, 0.75});
     assert(at.get_num_cols() == 0 && (at.real_row_degree(0) == GridD{0.75, 0.75}));
@@ -227,7 +229,7 @@ int main() {
     Coordinates degrees_only(1, 1, {{2, 3}}, {{0, 0}});
     degrees_only.set_col(0, {0});
     Grid imported(degrees_only);
-    Grid copied(static_cast<const SparseMatrix<int>&>(degrees_only));
+    Grid copied(static_cast<const Sparse&>(degrees_only));
     assert(copied.data == degrees_only.data);
     Grid assigned;
     assigned = degrees_only;

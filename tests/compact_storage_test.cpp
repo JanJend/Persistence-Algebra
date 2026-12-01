@@ -111,8 +111,9 @@ void dense_reduction_and_conversion() {
     const vec<r2degree> columns(70, {0, 0}), rows(512, {0, 0});
     Compact compact(70, 512, data, columns, rows);
     Vectors vectors(70, 512, data, columns, rows);
-    auto compact_kernel = compact.graded_kernel();
-    auto vector_kernel = vectors.graded_kernel();
+    // graded_kernel() consumes its object; the conversions below need the inputs.
+    auto compact_kernel = Compact(compact).graded_kernel();
+    auto vector_kernel = Vectors(vectors).graded_kernel();
     assert(compact_kernel.data == vector_kernel.data);
     assert(compact_kernel.col_degrees == vector_kernel.col_degrees);
     CSCMatrix<int> csc(70, 512);

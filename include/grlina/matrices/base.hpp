@@ -31,6 +31,8 @@
 #include <cassert>
 #include <regex>
 #include <stdexcept>
+#include <cstdint>
+#include <limits>
 #include <type_traits>
 #include <utility>
 #include <grlina/storage/columns.hpp>
@@ -57,7 +59,10 @@ using matrix_column_t = decltype(std::declval<const Matrix&>().get_col(0));
  */
 template<typename index>
 index linearise_position_reverse_ext(const index& i, const index& j, const index& ncols, const index& nrows) {
-    return (ncols-1-i)*nrows + j;
+    const auto position = (std::int64_t(ncols) - 1 - i) * std::int64_t(nrows) + j;
+    if (position > std::numeric_limits<index>::max())
+        throw std::overflow_error("Matrix position exceeds the index type; use a wider index");
+    return static_cast<index>(position);
 }
 
 /**
@@ -68,7 +73,10 @@ index linearise_position_reverse_ext(const index& i, const index& j, const index
  */
 template<typename index>
 index linearise_position_ext(const index& i, const index& j, const index& ncols, const index& nrows) {
-    return (i)*nrows + j;
+    const auto position = std::int64_t(i) * std::int64_t(nrows) + j;
+    if (position > std::numeric_limits<index>::max())
+        throw std::overflow_error("Matrix position exceeds the index type; use a wider index");
+    return static_cast<index>(position);
 }
 
 /**
@@ -506,8 +514,8 @@ class MatrixUtil{
         for(index j=0; j < this->num_cols; j++) {
             index p = col_last(j);
             while( p >= 0) {
-                if(pivots.count(p)) {
-                    index i = pivots[p];
+                if(auto pivot = pivots.find(p); pivot != pivots.end()) {
+                    index i = pivot->second;
                     col_op(i, j);
                     auto new_p = col_last(j);
                     GRLINA_ASSERT( new_p < p);
@@ -539,8 +547,8 @@ class MatrixUtil{
         for(index j=0; j < this->num_cols; j++) {
             index p = col_last(j);
             while( p >= threshold) {
-                if(pivots.count(p)) {
-                    index i = pivots[p];
+                if(auto pivot = pivots.find(p); pivot != pivots.end()) {
+                    index i = pivot->second;
                     col_op(i, j);
                     auto new_p = col_last(j);
                     GRLINA_ASSERT( new_p < p);
@@ -574,8 +582,8 @@ class MatrixUtil{
         for(index j = support.find_first(); j < this->num_cols; j = support.find_next(j)) {
             index p = col_last(j);
             while( p >= 0) {
-                if(pivots.count(p)) {
-                    index i = pivots[p];
+                if(auto pivot = pivots.find(p); pivot != pivots.end()) {
+                    index i = pivot->second;
                     col_op(i, j);
                     auto new_p = col_last(j);
                     GRLINA_ASSERT( new_p < p);
@@ -642,8 +650,8 @@ class MatrixUtil{
         for(index j=0; j < this->num_cols; j++) {
             index p = col_last(j);
             while( p >= 0) {
-                if(pivots.count(p)) {
-                    index i = pivots[p];
+                if(auto pivot = pivots.find(p); pivot != pivots.end()) {
+                    index i = pivot->second;
                     col_op(i, j);
                     performed_ops.col_op(i, j);
                     auto new_p = col_last(j);
@@ -667,8 +675,8 @@ class MatrixUtil{
         for(index j=0; j < this->num_cols; j++) {
             index p = col_last(j);
             while( p >= 0) {
-                if(pivots.count(p)) {
-                    index i = pivots[p];
+                if(auto pivot = pivots.find(p); pivot != pivots.end()) {
+                    index i = pivot->second;
                     col_op(i, j);
                     performed_ops.col_op(i, j);
                     auto new_p = col_last(j);
@@ -856,8 +864,8 @@ class MatrixUtil{
         for(index i = 0; i < N.data.size(); i++){
             auto p = N.col_last(i);
             while(p >= 0){
-                if(this->pivots.count(p)){
-                    index j = this->pivots[p];
+                if(auto pivot = this->pivots.find(p); pivot != this->pivots.end()){
+                    index j = pivot->second;
                     N.add_to_col(i, this->column(j));
                     if (get_ops){
                         solution.add_to_col(i, pre_performed_ops.column(j));
@@ -903,8 +911,8 @@ class MatrixUtil{
 
         index p = CT::last_entry_index(c);
         while(p >= 0 || (!complete_reduce)) {
-            if( this->pivots.count(p) ) {
-                index i = pivots[p];
+            if(auto pivot = this->pivots.find(p); pivot != this->pivots.end()) {
+                index i = pivot->second;
                 this->add_column_to(i, c);
                 if(get_ops){
                     if(reduce_S){

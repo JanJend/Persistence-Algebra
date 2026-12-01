@@ -16,7 +16,7 @@ unsigned span(const std::vector<unsigned>& columns) {
     }
     return members;
 }
-unsigned vector_mask(const vec<int>& c) { unsigned v=0; for (int r:c) v^=1u<<r; return v; }
+template<class Column> unsigned vector_mask(const Column& c) { unsigned v=0; for (int r:c) v^=1u<<r; return v; }
 bool brute_iso(Mat a, Mat b) {
     minimize(a); minimize(b);
     if (a.row_degrees!=b.row_degrees) return false;

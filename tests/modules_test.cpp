@@ -22,7 +22,7 @@ using Matrix = R2GradedSparseMatrix<int>;
 using TestModule = R2Module<int>;
 
 static_assert(is_graded_sparse_matrix_v<Matrix>);
-static_assert(std::is_base_of_v<GradedSparseMatrix<r2degree, int, Matrix>, Matrix>);
+static_assert(std::is_base_of_v<GradedSparseMatrix<r2degree, int, Matrix, matrix_storage_t<Matrix>>, Matrix>);
 static_assert(std::is_same_v<r2degree, std::array<double, 2>>);
 static_assert(is_degree<r2degree>::value);
 static_assert(is_degree_v<CoordinateDegree<float, 1>>);

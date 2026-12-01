@@ -158,7 +158,6 @@ static void legacy_kernel_comparison() {
         assert(plain_kernel.data == native_kernel.data);
         assert(plain_kernel.col_degrees == native_kernel.col_degrees);
         assert(plain_kernel.row_degrees == native_kernel.row_degrees);
-        assert(plain.data == native.data && plain.col_degrees == native.col_degrees);
         Grid original_grid(source);
         // Unused grid points change ordinal labels without changing the order.
         original_grid.include_real_degrees({{-10000000001LL, -10000000001LL}, {1, 1}});
@@ -176,11 +175,6 @@ static void legacy_kernel_comparison() {
         assert(real_degrees(grid_kernel.real_col_degrees()) == legacy_kernel.col_degrees);
         assert(real_degrees(native_kernel.row_degrees) == legacy_kernel.row_degrees);
         assert(real_degrees(grid_kernel.real_row_degrees()) == legacy_kernel.row_degrees);
-        assert(native.data == legacy.data && grid.data == legacy.data);
-        assert(real_degrees(native.col_degrees) == legacy.col_degrees);
-        assert(real_degrees(grid.real_col_degrees()) == legacy.col_degrees);
-        assert(real_degrees(native.row_degrees) == legacy.row_degrees);
-        assert(real_degrees(grid.real_row_degrees()) == legacy.row_degrees);
     };
     // All 2x3 binary matrices and all assignments of four incomparable/comparable
     // grades: ties, unsorted domains, zero columns and delayed kernel births.
@@ -240,17 +234,14 @@ static void muphasa_three_parameter_kernels() {
     using Grid = GridGradedSparseMatrix<long long, 3, int>;
     using Degree = Coordinates::degree_type;
     auto check = [](const Coordinates& source) {
+        // graded_kernel() consumes its object, so the checks use the copies.
         auto working = source;
         auto kernel = working.graded_kernel();
         check_kernel(source, kernel);
-        assert(working.data == source.data && working.col_degrees == source.col_degrees);
-        assert(working.row_degrees == source.row_degrees);
         Grid grid(source);
         const auto original_grid = grid;
         auto grid_kernel = grid.graded_kernel();
         check_kernel(original_grid, grid_kernel);
-        assert(grid.data == original_grid.data && grid.col_degrees == original_grid.col_degrees);
-        assert(grid.row_degrees == original_grid.row_degrees && grid.grid_ == original_grid.grid_);
         assert(grid_kernel.data == kernel.data && grid_kernel.real_col_degrees() == kernel.col_degrees);
         return kernel;
     };

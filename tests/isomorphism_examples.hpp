@@ -81,7 +81,7 @@ inline void apply(Mat& a, Operation op) {
     if (!op.row) a.col_op(op.source,op.target);
     else for (auto& column:a.data)
         if (std::binary_search(column.begin(),column.end(),op.source))
-            Column_traits<vec<int>,int>::add_to(vec<int>{op.target},column);
+            Column_traits<std::decay_t<decltype(column)>,int>::add_to(vec<int>{op.target},column);
 }
 struct Changes { int rows=0, columns=0; };
 inline Changes scramble(Mat& a, RNG& rng, int operations) {
@@ -106,7 +106,7 @@ inline Changes scramble(Mat& a, RNG& rng, int operations) {
             }
         } else {
             if (!a.is_admissible_column_operation(op.source,op.target) || a.data[op.source].empty()) continue;
-            auto c=a.data[op.target]; Column_traits<vec<int>,int>::add_to(a.data[op.source],c);
+            auto c=a.data[op.target]; Column_traits<decltype(c),int>::add_to(a.data[op.source],c);
             changes=true; fits=c.size()<=cap;
         }
         if (!changes || !fits) continue;

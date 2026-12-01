@@ -47,7 +47,7 @@ void functionality_demo() {
     vec<r2degree> row_degrees = {{1.0, 0.0}, {0.5, 0.5}, {0.0, 1.0}};
 
     R2GradedSparseMatrix<int> P(3, 3);
-    P.data = test_data;
+    P.assign_data(test_data);
     P.col_degrees = col_degrees;
     P.row_degrees = row_degrees;
     std::cout << "   or use the constructor with degrees: " << std::endl;
@@ -197,7 +197,7 @@ void algebraic_functionality_demo() {
     M1.row_degrees = {{1, 1}, {1, 1}};
     M1.data = {{0}, {0, 1}};
     M1.print_graded();
-    SparseMatrix<int> M2_(2, 2, "Identity");
+    R2GradedSparseMatrix<int>::SparseBase M2_(2, 2, "Identity");
     R2GradedSparseMatrix<int> M2(M2_);
     M2.row_degrees = {{1, 1}, {2, 2}};
     M2.col_degrees = {{2, 2}, {2, 2}};

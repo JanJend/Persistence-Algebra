@@ -21,7 +21,7 @@ void compute_quiver_rep(std::filesystem::path input_path, std::filesystem::path 
         edges = equidistant_grid_edges<int>(optional_value, optional_value);
         // edges = minimal_directed_graph<r2degree, int>(vertices); could change to this
     }
-    QuiverRepresentation<int, r2degree> rep = presentation.induced_quiver_rep(vertices, edges);
+    auto rep = presentation.induced_quiver_rep(vertices, edges);
 
     std::ofstream output_file(output_path);
     if (!output_file.is_open()) {

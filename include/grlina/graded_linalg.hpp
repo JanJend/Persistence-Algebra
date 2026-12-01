@@ -12,6 +12,7 @@
 #include <grlina/quiver_representations.hpp>
 #include <grlina/matrices/io.hpp>
 #include <grlina/hom_algorithms.hpp>
+#include <grlina/hom_updates.hpp>
 #include <grlina/module/module_base.hpp>
 #include <grlina/module/submodule.hpp>
 #include <grlina/hom_interface.hpp>

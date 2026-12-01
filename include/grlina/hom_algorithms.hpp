@@ -443,12 +443,16 @@ SparseMatrix<index> Alg_B_test(
  * @param A 
  * @param B 
  * @param row_indices If the row indices of B are shifted, this vector contains the shift.
+ * @param canonical Return the canonical basis: every map in normal form modulo the relations
+ *        of B (no entry on their pivot rows at the degree of its generator) and the basis in
+ *        reduced column echelon form ordered by pivot. A Hom space then has exactly one basis,
+ *        so bases can be compared and updated (see hom_updates.hpp).
  * @return vec<SparseMatrix<index>> 
  */
 template <typename D, typename index, typename DERIVED, typename Storage>
 std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_optimised(const GradedSparseMatrix<D, index, DERIVED, Storage>& A, const GradedSparseMatrix<D, index, DERIVED, Storage>& B,
     const vec<index>& row_indices_A = vec<index>(), const vec<index>& row_indices_B = vec<index>(),
-    const bool info = false, int threads = 1);
+    const bool info = false, int threads = 1, bool canonical = false);
 
 
 /**
@@ -978,7 +982,7 @@ namespace graded_linalg {
 template<bool KeepPresentationPairs = false, class Matrix>
 auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
     const vec<matrix_index_t<Matrix>>& row_indices_A = vec<matrix_index_t<Matrix>>(), const vec<matrix_index_t<Matrix>>& row_indices_B = vec<matrix_index_t<Matrix>>(),
-    const bool info = false, int threads = 1)  {
+    const bool info = false, int threads = 1, bool canonical = false)  {
     using index = matrix_index_t<Matrix>;
     using D = typename Matrix::degree_type;
     using StoredDT = Degree_traits<base_degree<Matrix>>;
@@ -1109,7 +1113,31 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
         timer.start();
     }
 
-    if constexpr (!KeepPresentationPairs) K.column_reduction_triangular(true);
+    if constexpr (!KeepPresentationPairs) {
+        K.column_reduction_triangular(true);
+        if (canonical) {
+            // Q has no unknowns on the pivot rows of B's relations at the degree of its
+            // generator, so its maps are already normal forms. Unknowns are ordered by
+            // (generator of A, generator of B), so the reduced echelon form ordered by pivot
+            // is the unique basis. Each column clears the other pivot rows, top down, with
+            // the triangular columns, so columns are independent jobs.
+            GRLINA_ASSERT(std::is_sorted(variable_positions.begin(), variable_positions.end()));
+            const auto triangular = K.data;
+            parallel_for(K.data.size(), threads, [&](std::size_t j) {
+                auto& column = K.data[j];
+                std::size_t end = column.size() - 1;
+                while (end > 0) {
+                    const index r = column[end - 1];
+                    const auto pivot = K.pivots.find(r);
+                    if (pivot == K.pivots.end()) { --end; continue; }
+                    Column_traits<vec<index>, index>::add_to(triangular[pivot->second], column);
+                    end = static_cast<std::size_t>(std::lower_bound(column.begin(), column.end(), r) - column.begin());
+                }
+            });
+            K.pivots.clear();
+            std::sort(K.data.begin(), K.data.end(), [](const auto& a, const auto& b) { return a.back() < b.back(); });
+        }
+    }
 
     if(info){
         timer.stop();
@@ -1387,10 +1415,10 @@ auto hom_space_no_opt_impl(
 template <typename D, typename index, typename DERIVED, typename Storage>
 std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_optimised(const GradedSparseMatrix<D, index, DERIVED, Storage>& A, const GradedSparseMatrix<D, index, DERIVED, Storage>& B,
     const vec<index>& row_indices_A, const vec<index>& row_indices_B,
-    const bool info, int threads) {
+    const bool info, int threads, bool canonical) {
     return hom_space_optimised_impl(static_cast<const DERIVED&>(A),
                                             static_cast<const DERIVED&>(B),
-                                            row_indices_A, row_indices_B, info, threads);
+                                            row_indices_A, row_indices_B, info, threads, canonical);
 }
 
 template <typename D, typename index, typename DERIVED, typename Storage>

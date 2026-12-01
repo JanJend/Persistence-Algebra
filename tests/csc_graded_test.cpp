@@ -20,7 +20,7 @@ using Mod = R2Module<int, CSCStorage<int>>;
 
 static_assert(is_graded_sparse_matrix_v<Mat>);
 static_assert(std::is_base_of_v<Base, Mat>);
-static_assert(std::is_base_of_v<SparseMatrix<int>, R2GradedSparseMatrix<int>>);
+static_assert(std::is_base_of_v<SparseMatrix<int, DefaultSparseStorage<int>>, R2GradedSparseMatrix<int>>);
 static_assert(std::is_same_v<decltype(std::declval<const Mod&>().presentation()), const Mat&>);
 static_assert(std::is_same_v<decltype(std::declval<Mat>().graded_kernel()), Mat>);
 

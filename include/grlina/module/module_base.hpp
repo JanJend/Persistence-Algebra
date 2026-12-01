@@ -504,7 +504,8 @@ public:
 
 // Compatibility spelling from the first module API.
 template <typename Matrix> using PersistenceModule = Module<Matrix>;
-template <typename index, typename Storage = vec<vec<index>>>
+// Follows R2GradedSparseMatrix's default storage, so R2Module<index> presents R2GradedSparseMatrix<index>.
+template <typename index, typename Storage = DefaultSparseStorage<index>>
 using R2Module = Module<R2GradedSparseMatrix<index, Storage>>;
 
 /** Construct the homology output and optionally retain cycle representatives.

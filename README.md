@@ -32,7 +32,7 @@ decode the stored indices through their grid. `base_degree<Matrix>` is the type
 stored in `row_degrees` and `col_degrees`; `Matrix::degree_type` is the actual
 degree type. These types coincide for ordinary matrices.
 
-### Optional compact column storage
+### Compact column storage
 
 `<grlina/storage/compact.hpp>` provides `CompactStorage<Index>` for mutable
 sparse matrices. A 32-bit column occupies 16 bytes and stores up to three entries
@@ -54,10 +54,16 @@ skip empty additions. Row projections filter existing columns in place, and
 completed projected-kernel columns transfer their owned storage into the result.
 Conversions to vector and CSC storage use `assign_data()`.
 
-Configure with `-DGRLINA_USE_COMPACT_COLUMNS=ON` to select compact storage for
-the `R2Matrix<>` and `R3Matrix<>` aliases throughout a linked application.
-The CMake target propagates this choice to all translation units. The default
-remains vector storage; the other matrix templates keep their existing defaults.
+`GRLINA_USE_COMPACT_COLUMNS` is on by default. It selects compact storage as
+`DefaultSparseStorage<Index>`, the default of `R2GradedSparseMatrix`,
+`CoordGradedSparseMatrix` (and so `R2Matrix<>`, `R3Matrix<>`),
+`GridGradedSparseMatrix` and `R2Module`. Configure with
+`-DGRLINA_USE_COMPACT_COLUMNS=OFF` to make these vector storage again. The
+CMake target propagates this choice to all translation units. `SparseMatrix`
+and the generic `GradedSparseMatrix` base keep vector storage by default.
+Matrices with different storage are different types: convert with
+`assign_data()`, and spell the storage of a base explicitly, for example
+`SparseMatrix<int, DefaultSparseStorage<int>>` or `Matrix::SparseBase`.
 
 ### Optional CSC matrix storage
 
@@ -79,8 +85,8 @@ copy.shift({1, 2}); // Changes degrees; the entry buffers remain shared.
 copy.col_op(0, 1);  // Supported, but warns about CSC mutation cost.
 ```
 
-`SparseMatrix<int>`, `R2GradedSparseMatrix<int>`, and `R2Module<int>` keep their
-vector-of-vectors storage. Graded matrices always inherit from
+`R2Module<int>` always presents an `R2GradedSparseMatrix<int>`; both follow
+`DefaultSparseStorage<int>`. Graded matrices always inherit from
 `SparseMatrix<index, Storage>`; the added template argument selects only storage
 at compile time. `const` controls mutability and does not choose the
 representation. The same option is available through the generic
@@ -596,6 +602,7 @@ include/grlina/
 │   ├── upset.hpp             # Scalar-templated 2D upsets, reverse inclusion
 │   └── poset_operations.hpp  # Degree Hasse diagrams and CSV export
 ├── hom_algorithms.hpp        # Full and optimized Hom-space algorithms
+├── hom_updates.hpp           # Canonical Hom bases and their updates after presentation changes
 ├── hom_core_class.hpp        # Homomorphism class and resolution lifts
 ├── hom_interface.hpp         # Module Hom bases and canonical shift interfaces
 ├── module/
@@ -640,6 +647,14 @@ The old matrix and storage header paths have been removed.
 `ChainBasisMaps` and its identity helper live with `ChainComplex` in
 `proj_chain_complex.hpp`. Euler-characteristic Hilbert helpers live with
 `Module` in `module/module_base.hpp`. Hom-space algorithms share `hom_algorithms.hpp`.
+`hom_space_optimised(..., canonical = true)` returns the canonical basis of a Hom
+space: its maps are already normal forms modulo the target relations, and the option
+puts the basis into reduced column echelon form ordered by pivot, so equal spaces
+have equal bases. `hom_updates.hpp` keeps Hom spaces in this form: `hom_basis`
+computes one with that option, and
+`hom_restrict_source`, `hom_quotient_target` and `hom_direct_sum` derive the Hom
+space after the source or target gains relations or direct summands from an
+existing basis instead of recomputing it.
 Submodule containment is `S.contains(T)` in `module/submodule.hpp`, with a check
 that both submodules have the same parent object. Equality checks containment
 in both directions; `present_same_submodule` adapts this to presentation and

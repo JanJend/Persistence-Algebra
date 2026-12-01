@@ -22,6 +22,7 @@
 #include <grlina/general.hpp>
 #include <vector>
 #include <algorithm>
+#include <functional>
 #include <iterator>
 #include <set>
 #include <random>
@@ -180,7 +181,13 @@ vec<index> rev_add(vec<index>& a, vec<index>& b) {
 */
 template <typename index>
 void rev_add_to(vec<index>& a, vec<index>& b) {
-    b = rev_add(a, b);
+    // The sum is built in a per-thread buffer and copied back, so b allocates only to grow.
+    thread_local vec<index> c;
+    c.clear();
+    c.reserve(a.size() + b.size());
+    std::set_symmetric_difference(a.begin(), a.end(), b.begin(), b.end(),
+                                  std::back_inserter(c), std::greater<index>());
+    b.assign(c.begin(), c.end());
 }
 
 template <typename index>
@@ -188,11 +195,27 @@ struct Column_traits<vec<index>, index> {
 
     template<class Range>
     static void add_to(const Range& v, vec<index>& w) {
-        vec<index> result;
-        result.reserve(v.size() + w.size());
-        std::set_symmetric_difference(v.begin(), v.end(), w.begin(), w.end(),
-                                    std::back_inserter(result));
-        w = std::move(result);
+        if constexpr (std::is_same_v<Range, vec<index>>) {
+            if (&v == &w) { w.clear(); return; }
+        }
+        const std::size_t n = w.size(), m = static_cast<std::size_t>(std::distance(v.begin(), v.end()));
+        if (m == 0) return;
+        // Merge from the back into w's own buffer: the write position never overtakes the
+        // unread entries of w, so w allocates only to grow, and then exactly.
+        if (w.capacity() < n + m) w.reserve(n + m);
+        w.resize(n + m);
+        auto out = w.end();
+        auto wi = w.begin() + static_cast<std::ptrdiff_t>(n);
+        auto vi = v.end();
+        while (wi != w.begin() && vi != v.begin()) {
+            const index a = *std::prev(wi), b = *std::prev(vi);
+            if (a > b) { *--out = a; --wi; }
+            else if (b > a) { *--out = b; --vi; }
+            else { --wi; --vi; }
+        }
+        while (vi != v.begin()) *--out = *--vi;
+        out = std::move_backward(w.begin(), wi, out);
+        w.erase(w.begin(), out);
     }
 
     static bool is_nonzero_at(const vec<index>& v, index i) {
