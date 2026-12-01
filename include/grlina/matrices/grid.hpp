@@ -7,6 +7,7 @@
 #include <array>
 #include <iomanip>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -16,12 +17,48 @@
 
 namespace graded_linalg {
 
+/** The axes of a grid, shared by copies until one of them changes them. Reading never
+ * copies, so matrices split off from one presentation share its grid; edit() first gives
+ * this object a private copy if the axes are shared.
+ */
+template <typename Scalar, std::size_t Dimension>
+class SharedGrid {
+public:
+    using Axes = std::array<vec<Scalar>, Dimension>;
+    SharedGrid() : axes_(std::make_shared<Axes>()) {}
+    SharedGrid(Axes axes) : axes_(std::make_shared<Axes>(std::move(axes))) {}
+    operator const Axes&() const { return get(); }
+    const vec<Scalar>& operator[](std::size_t axis) const { return get()[axis]; }
+    auto begin() const { return get().begin(); }
+    auto end() const { return get().end(); }
+    static constexpr std::size_t size() { return Dimension; }
+    Axes& edit() {
+        if (!axes_) axes_ = std::make_shared<Axes>();
+        else if (axes_.use_count() > 1) axes_ = std::make_shared<Axes>(*axes_);
+        return *axes_;
+    }
+    void fill(const vec<Scalar>& axis) { Axes axes; axes.fill(axis); axes_ = std::make_shared<Axes>(std::move(axes)); }
+    friend bool operator==(const SharedGrid& a, const SharedGrid& b) { return a.axes_ == b.axes_ || a.get() == b.get(); }
+    friend bool operator==(const SharedGrid& a, const Axes& b) { return a.get() == b; }
+    friend bool operator==(const Axes& a, const SharedGrid& b) { return a == b.get(); }
+    friend bool operator!=(const SharedGrid& a, const SharedGrid& b) { return !(a == b); }
+    friend bool operator!=(const SharedGrid& a, const Axes& b) { return !(a == b); }
+    friend bool operator!=(const Axes& a, const SharedGrid& b) { return !(a == b); }
+private:
+    // A moved-from grid has no axes object; it reads as empty axes, like a moved-from array.
+    const Axes& get() const {
+        static const Axes none{};
+        return axes_ ? *axes_ : none;
+    }
+    std::shared_ptr<Axes> axes_;
+};
+
 // Put both matrices on the union grid, preserving their real degrees.
 template <typename Scalar, std::size_t Dimension, typename Index, typename Storage>
 void merge_grids(GridGradedSparseMatrix<Scalar, Dimension, Index, Storage>& left,
                  GridGradedSparseMatrix<Scalar, Dimension, Index, Storage>& right) {
     if (left.grid_ == right.grid_) return;
-    auto axes = left.grid_;
+    typename GridGradedSparseMatrix<Scalar, Dimension, Index, Storage>::Grid axes = left.grid_;
     for (std::size_t a = 0; a < Dimension; ++a)
         axes[a].insert(axes[a].end(), right.grid_[a].begin(), right.grid_[a].end());
     left.reindex_grid(axes);
@@ -41,7 +78,8 @@ struct GridGradedSparseMatrix
 
     // D is an integer degree; GridD is its image under the grid.
     // grid_[a][d[a]] is the image of d[a] on axis a. Axes are strictly increasing.
-    Grid grid_;
+    // Copies of a matrix share its grid until one of them changes it.
+    SharedGrid<Scalar, Dimension> grid_;
 
     // A zero on each axis gives default degree 0 an image under the grid.
     GridGradedSparseMatrix() { grid_.fill({Scalar{}}); }
@@ -65,11 +103,17 @@ struct GridGradedSparseMatrix
     GridGradedSparseMatrix(Index columns, Index rows, const array<Index>& entries,
                           vec<GridD> c, vec<GridD> r)
         : Base(columns, rows, entries, vec<D>(columns), vec<D>(rows)) { set_real_degrees(c, r); }
-    GridGradedSparseMatrix(Index columns, Index rows, vec<D> c, vec<D> r, Grid axes)
+    GridGradedSparseMatrix(Index columns, Index rows, vec<D> c, vec<D> r, SharedGrid<Scalar, Dimension> axes)
         : Base(columns, rows, std::move(c), std::move(r)), grid_(std::move(axes)) {}
     GridGradedSparseMatrix(Index columns, Index rows, const array<Index>& entries,
-                          vec<D> c, vec<D> r, Grid axes)
+                          vec<D> c, vec<D> r, SharedGrid<Scalar, Dimension> axes)
         : Base(columns, rows, entries, std::move(c), std::move(r)), grid_(std::move(axes)) {}
+    // Plain axes, e.g. braced lists, which do not convert to SharedGrid implicitly.
+    GridGradedSparseMatrix(Index columns, Index rows, vec<D> c, vec<D> r, Grid axes)
+        : GridGradedSparseMatrix(columns, rows, std::move(c), std::move(r), SharedGrid<Scalar, Dimension>(std::move(axes))) {}
+    GridGradedSparseMatrix(Index columns, Index rows, const array<Index>& entries,
+                          vec<D> c, vec<D> r, Grid axes)
+        : GridGradedSparseMatrix(columns, rows, entries, std::move(c), std::move(r), SharedGrid<Scalar, Dimension>(std::move(axes))) {}
 
     template <typename OtherScalar, typename Derived>
     explicit GridGradedSparseMatrix(const GradedSparseMatrix<CoordinateDegree<OtherScalar, Dimension>, Index, Derived, Storage>& matrix)
@@ -80,7 +124,8 @@ struct GridGradedSparseMatrix
         this->is_identity = matrix.is_identity;
     }
     template <typename OtherScalar, typename Derived>
-    GridGradedSparseMatrix(const GradedSparseMatrix<CoordinateDegree<OtherScalar, Dimension>, Index, Derived, Storage>& matrix, Grid axes)
+    GridGradedSparseMatrix(const GradedSparseMatrix<CoordinateDegree<OtherScalar, Dimension>, Index, Derived, Storage>& matrix,
+                          SharedGrid<Scalar, Dimension> axes)
         : Base(matrix.get_num_cols(), matrix.get_num_rows()), grid_(std::move(axes)) {
         this->assign_data(matrix.data);
         for (Index i = 0; i < matrix.get_num_cols(); ++i)
@@ -114,7 +159,9 @@ struct GridGradedSparseMatrix
     explicit GridGradedSparseMatrix(const GridGradedSparseMatrix<OtherScalar, Dimension, Index, Storage>& matrix)
         : Base(matrix.get_num_cols(), matrix.get_num_rows(), matrix.col_degrees, matrix.row_degrees) {
         this->assign_data(matrix.data);
-        for (std::size_t a = 0; a < Dimension; ++a) grid_[a].assign(matrix.grid_[a].begin(), matrix.grid_[a].end());
+        Grid axes;
+        for (std::size_t a = 0; a < Dimension; ++a) axes[a].assign(matrix.grid_[a].begin(), matrix.grid_[a].end());
+        grid_ = std::move(axes);
         this->compatibly_sorted = matrix.compatibly_sorted;
         this->is_identity = matrix.is_identity;
     }
@@ -158,8 +205,8 @@ struct GridGradedSparseMatrix
         Self result(static_cast<const SparseMatrix<Index, Storage>&>(left) * static_cast<const SparseMatrix<Index, Storage>&>(right));
         result.grid_ = left.grid_;
         for (std::size_t a = 0; a < Dimension; ++a)
-            result.grid_[a].insert(result.grid_[a].end(), right.grid_[a].begin(), right.grid_[a].end());
-        normalize_grids(result.grid_);
+            result.grid_.edit()[a].insert(result.grid_[a].end(), right.grid_[a].begin(), right.grid_[a].end());
+        normalize_grids(result.grid_.edit());
         result.row_degrees = encode_degrees(left.real_row_degrees(), result.grid_);
         result.col_degrees = encode_degrees(right.real_col_degrees(), result.grid_);
         result.compatibly_sorted = false;
@@ -169,8 +216,8 @@ struct GridGradedSparseMatrix
         Self result(static_cast<const SparseMatrix<Index, Storage>&>(left) + static_cast<const SparseMatrix<Index, Storage>&>(right));
         result.grid_ = left.grid_;
         for (std::size_t a = 0; a < Dimension; ++a)
-            result.grid_[a].insert(result.grid_[a].end(), right.grid_[a].begin(), right.grid_[a].end());
-        normalize_grids(result.grid_);
+            result.grid_.edit()[a].insert(result.grid_[a].end(), right.grid_[a].begin(), right.grid_[a].end());
+        normalize_grids(result.grid_.edit());
         result.col_degrees = encode_degrees(left.real_col_degrees(), result.grid_);
         result.row_degrees = encode_degrees(left.real_row_degrees(), result.grid_);
         result.compatibly_sorted = left.compatibly_sorted;
@@ -180,7 +227,7 @@ struct GridGradedSparseMatrix
     void append_matrix(const Self& other) {
         if (grid_ == other.grid_) { Base::append_matrix(other); return; }
         GRLINA_ASSERT(this->real_row_degrees() == other.real_row_degrees());
-        auto axes = grid_;
+        Grid axes = grid_;
         for (std::size_t a = 0; a < Dimension; ++a)
             axes[a].insert(axes[a].end(), other.grid_[a].begin(), other.grid_[a].end());
         reindex_grid(std::move(axes));
@@ -265,7 +312,7 @@ struct GridGradedSparseMatrix
     }
     void shift(const GridD& amount) {
         for (std::size_t a = 0; a < Dimension; ++a)
-            for (auto& coordinate : grid_[a]) coordinate -= amount[a];
+            for (auto& coordinate : grid_.edit()[a]) coordinate -= amount[a];
     }
     void shift_generators(const GridD& amount) {
         auto rows = real_row_degrees();
@@ -384,7 +431,7 @@ struct GridGradedSparseMatrix
         snap_to_grid(std::move(axes), images);
     }
     void cut_above(const std::array<double, Dimension>& cutoffs, const vec<Self*>& images = {}) {
-        auto axes = grid_;
+        Grid axes = grid_;
         apply_in_coordinates([&](auto& coordinates, const auto& outgoing) {
             coordinates.cut_above(cutoffs, outgoing);
         }, images);
@@ -455,7 +502,7 @@ struct GridGradedSparseMatrix
     void reindex_grid(const vec<Scalar>& x, const vec<Scalar>& y) { reindex_grid(Grid{x, y}); }
     void rebuild_grid_maps() { this->pivots.clear(); }
     void include_real_degrees(const vec<GridD>& degrees) {
-        auto axes = grid_;
+        Grid axes = grid_;
         for (const auto& degree : degrees)
             for (std::size_t a = 0; a < Dimension; ++a) axes[a].push_back(degree[a]);
         reindex_grid(std::move(axes));
@@ -580,7 +627,7 @@ void set_geometric_degrees(Matrix& matrix,
                           const std::vector<typename Matrix::degree_type>& columns,
                           const std::vector<typename Matrix::degree_type>& rows) {
     if constexpr (matrix_grid_backed_v<Matrix>) {
-        auto axes = matrix.grid_;
+        typename Matrix::Grid axes = matrix.grid_;
         matrix.set_real_degrees(columns, rows);
         for (std::size_t axis = 0; axis < axes.size(); ++axis)
             axes[axis].insert(axes[axis].end(), matrix.grid_[axis].begin(), matrix.grid_[axis].end());

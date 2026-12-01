@@ -211,7 +211,7 @@ vec<DERIVED> hom_space_basis_new(
         source.compute_rows_forward();
         auto lifts = hom_space_basis_new(source, target, use_hom_exactness, info,
                                          reduce_lift_duplicates, max_basis_size, coefficient_basis, threads);
-        auto axes = grid_A.grid_;
+        typename DERIVED::Grid axes = grid_A.grid_;
         for (std::size_t axis = 0; axis < axes.size(); ++axis)
             axes[axis].insert(axes[axis].end(), grid_B.grid_[axis].begin(), grid_B.grid_[axis].end());
         vec<DERIVED> result;

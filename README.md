@@ -26,6 +26,12 @@ values. Use `dim_at_grid_degree(indices)` or
 `append_column_at_grid_degree(column, indices)` for stored indices. This rule
 also applies when `Scalar` and `Index` are the same integer type.
 
+`grid_` is a `SharedGrid`: copies of a matrix, and matrices built from it such
+as summands, `empty_like` or restricted copies, share one `Grid` until one of
+them changes its axes. Reading `grid_[a]` or converting to `const Grid&` never
+copies; change axes through `grid_.edit()`, which first makes the grid private
+if it is shared.
+
 All graded matrices expose `degree_type`, `row_degree(i)`, and `col_degree(j)`
 for actual degrees. Ordinary matrices return their stored degree; grid matrices
 decode the stored indices through their grid. `base_degree<Matrix>` is the type

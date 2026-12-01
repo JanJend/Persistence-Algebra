@@ -708,11 +708,26 @@ struct SparseMatrix : public MatrixUtil<vec<index>, index, SparseMatrix<index, S
     }
 
     // Adds the i-th row to the j-th when rows are stored in reverse order.
-    // also updates the columns, but without sorting or removing duplicates.
+    // Also updates the columns, without sorting them: row j is appended, which can leave
+    // cancelling pairs. Columns that are not sorted for a long time would collect many,
+    // so a column cancels its pairs whenever it is about to grow its buffer; it then
+    // holds at most about twice its entries.
     void fast_rev_row_op(index i, index j){
         GRLINA_ASSERT(i != j);
         for(index k : this->_rows[i]){
-            this->append_entry(k, j);
+            this->edit_col(k, [j](auto& column) {
+                if (column.size() == column.capacity()) {
+                    std::sort(column.begin(), column.end());
+                    auto out = column.begin();
+                    for (auto it = column.begin(); it != column.end();) {
+                        auto next = std::find_if(it, column.end(), [&](index x) { return x != *it; });
+                        if ((next - it) % 2) *out++ = *it;
+                        it = next;
+                    }
+                    column.resize(static_cast<std::size_t>(out - column.begin()));
+                }
+                column.push_back(j);
+            });
         }
         rev_add_to(this->_rows[i], this->_rows[j]);
     }
