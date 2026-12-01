@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include <grlina/hom_algorithms.hpp>
@@ -20,13 +21,13 @@ template <typename Matrix>
 std::vector<Homomorphism<Matrix>> module_hom_space_basis(
     std::shared_ptr<const Module<Matrix>> domain,
     std::shared_ptr<const Module<Matrix>> target,
-    HomAlgorithm algorithm, bool info = false) {
+    HomAlgorithm algorithm, bool info = false, int threads = 1) {
     GRLINA_DEBUG_CHECK(if (!domain || !target)
         throw std::invalid_argument("Hom basis requires non-null domain and target modules"));
     Matrix source_presentation = domain->presentation();
     source_presentation.compute_rows_forward();
     std::vector<Matrix> generator_lifts =
-        hom_space_basis(source_presentation, target->presentation(), algorithm, info);
+        hom_space_basis(source_presentation, target->presentation(), algorithm, info, threads);
     std::vector<Homomorphism<Matrix>> homomorphisms;
     for (Matrix& generator_lift : generator_lifts)
         homomorphisms.emplace_back(domain, target, std::move(generator_lift));
@@ -55,8 +56,8 @@ std::vector<Homomorphism<Matrix>> module_hom_space_basis(
 template <typename Matrix>
 std::vector<Homomorphism<Matrix>> module_endomorphism_basis(
     std::shared_ptr<const Module<Matrix>> module,
-    HomAlgorithm algorithm, bool info = false) {
-    return module_hom_space_basis(module, module, algorithm, info);
+    HomAlgorithm algorithm, bool info = false, int threads = 1) {
+    return module_hom_space_basis(module, module, algorithm, info, threads);
 }
 
 template <typename Matrix>
@@ -64,6 +65,86 @@ std::vector<Homomorphism<Matrix>> module_endomorphism_basis(
     std::shared_ptr<const Module<Matrix>> module,
     bool use_hom_exactness = false, bool info = false) {
     return module_hom_space_basis(module, module, use_hom_exactness, info);
+}
+
+/** Generator-lift interface for the image of Hom(pullback, pushforward).
+ * Null composition matrices mean identity. target_relations presents the final
+ * target: append submodule generators to encode a quotient pushforward without
+ * constructing a quotient module or map. The maps must share domain/target,
+ * and all matrices must use compatible generator coordinates and grades.
+ *
+ * Return original indices whose composites form an F2 basis of the image of
+ * span(maps), not necessarily of the whole Hom space. Whole maps are flattened
+ * after composition and normalization; generator columns are not selected
+ * separately. Maps are lifted lazily in bounded batches, with one basis solve.
+ */
+template<class Matrix, class MapFamily,
+         std::enable_if_t<is_graded_sparse_matrix_v<Matrix>, int> = 0>
+std::vector<std::size_t> hom_image_basis_indices(
+    const MapFamily& maps, const Matrix& target_relations,
+    const Matrix* pullback = nullptr, const Matrix* pushforward = nullptr,
+    int threads = 1, const std::atomic<int>* thread_budget = nullptr) {
+    if (threads < 1) throw std::invalid_argument("Thread count must be positive");
+    if (maps.empty()) return {};
+    const auto degrees = pullback ? geometric_col_degrees(*pullback)
+        : geometric_row_degrees(maps[0].domain()->presentation());
+    return independent_matrix_family_indices_modulo_target_relations(maps.size(),
+        [&](std::size_t i) {
+            decltype(auto) map = maps[i];
+            auto lift = pullback ? map.generator_lift() * *pullback : map.generator_lift();
+            if (pushforward) lift = *pushforward * lift;
+            return lift;
+        }, target_relations, degrees, threads, thread_budget);
+}
+
+/** Image basis for alpha*: Hom(X,Y) -> Hom(A,Y), f |-> f alpha, and/or
+ * beta_*: Hom(X,Y) -> Hom(X,B), f |-> beta f. These commuting maps are
+ * components of the natural transformations Hom(alpha,-) and Hom(-,beta).
+ * Omitted maps mean identity. Normalize only in the final target and return
+ * indices into the original family, in order; the original maps are unchanged.
+ * MapFamily may also construct its Homomorphism objects lazily in operator[].
+ */
+template<class MapFamily>
+std::vector<std::size_t> hom_image_basis_indices(
+    const MapFamily& maps,
+    const std::decay_t<decltype(maps[0])>* pullback = nullptr,
+    const std::decay_t<decltype(maps[0])>* pushforward = nullptr,
+    int threads = 1, const std::atomic<int>* thread_budget = nullptr) {
+    if (threads < 1) throw std::invalid_argument("Thread count must be positive");
+    if (maps.empty()) return {};
+    using Matrix = std::decay_t<decltype(maps[0].generator_lift())>;
+    decltype(auto) first = maps[0];
+    const auto domain = first.domain(), target = first.target();
+    GRLINA_DEBUG_CHECK(
+        if (pullback && pullback->target() != domain)
+            throw std::invalid_argument("Hom pullback has incompatible target module");
+        if (pushforward && pushforward->domain() != target)
+            throw std::invalid_argument("Hom pushforward has incompatible domain module");
+        for (std::size_t i = 1; i < maps.size(); ++i) {
+            decltype(auto) map = maps[i];
+            if (map.domain() != domain || map.target() != target)
+                throw std::invalid_argument("Hom image requires common domain and target modules");
+        });
+    return hom_image_basis_indices<Matrix>(maps,
+        pushforward ? pushforward->target()->presentation() : target->presentation(),
+        pullback ? &pullback->generator_lift() : nullptr,
+        pushforward ? &pushforward->generator_lift() : nullptr, threads, thread_budget);
+}
+
+/** Original indices giving a basis of the image under pullback along alpha. */
+template<class Matrix, class MapFamily>
+std::vector<std::size_t> hom_pullback_image_basis_indices(
+    const MapFamily& maps, const Homomorphism<Matrix>& alpha, int threads = 1,
+    const std::atomic<int>* thread_budget = nullptr) {
+    return hom_image_basis_indices(maps, &alpha, nullptr, threads, thread_budget);
+}
+
+/** Original indices giving a basis of the image under pushforward along beta. */
+template<class Matrix, class MapFamily>
+std::vector<std::size_t> hom_pushforward_image_basis_indices(
+    const MapFamily& maps, const Homomorphism<Matrix>& beta, int threads = 1,
+    const std::atomic<int>* thread_budget = nullptr) {
+    return hom_image_basis_indices(maps, nullptr, &beta, threads, thread_budget);
 }
 
 /** Flatten a supplied map family without copying full graded matrices. */
@@ -137,29 +218,24 @@ struct EndQuotientCoefficients {
 template<class Matrix, class Storage>
 EndQuotientCoefficients<SparseMatrix<std::ptrdiff_t, Storage>> End_d_0_coefficients(
     const Homomorphism<Matrix>& eta, const SparseMatrix<std::ptrdiff_t, Storage>& E,
-    HomAlgorithm algorithm = HomAlgorithm::optimised) {
+    HomAlgorithm algorithm = HomAlgorithm::optimised, int threads = 1) {
     auto source = eta.domain()->presentation();
     source.compute_rows_forward();
     const auto& target = eta.target()->presentation();
-    auto H = hom_space_coefficients<Storage>(source, target, algorithm);
+    auto H = hom_space_coefficients<Storage>(source, target, algorithm, false, threads);
     auto W = E;
-    MapCoefficientContext<Matrix>(source, target).normalize(W);
-    reduce_quotient_in_place(W, H);
+    MapCoefficientContext<Matrix>(source, target, threads).normalize(W, threads);
+    reduce_quotient_in_place(W, H, threads);
     return {std::move(H), std::move(W)};
 }
 
 template<class Storage = DefaultSparseStorage<std::ptrdiff_t>, class Matrix>
 EndQuotientCoefficients<SparseMatrix<std::ptrdiff_t, Storage>> End_d_0_coefficients(
-    const Homomorphism<Matrix>& eta, HomAlgorithm algorithm = HomAlgorithm::optimised) {
+    const Homomorphism<Matrix>& eta, HomAlgorithm algorithm = HomAlgorithm::optimised, int threads = 1) {
     auto source = eta.domain()->presentation();
     source.compute_rows_forward();
     const auto& target = eta.target()->presentation();
-    auto H = hom_space_coefficients<Storage>(source, target, algorithm);
-    auto W = algorithm == HomAlgorithm::optimised
-        ? hom_space_shift_image_coefficients<Storage>(source, source, target)
-        : hom_space_coefficients<Storage>(source, source, algorithm);
-    if (algorithm != HomAlgorithm::optimised) MapCoefficientContext<Matrix>(source, target).normalize(W);
-    reduce_quotient_in_place(W, H);
+    auto [H, W] = hom_shift_quotient_coefficients<Storage>(source, source, target, algorithm, false, threads);
     return {std::move(H), std::move(W)};
 }
 
@@ -259,24 +335,19 @@ std::vector<Matrix> homomorphism_lift_basis(const Matrix& domain, const Matrix& 
 /** Representatives of End(X)_d / End(X)_0 = Hom(X,X_d) / eta_d End(X).
  * d is the actual shift; this function does not double it. Normalize both map
  * families modulo the relations of X_d before taking their linear quotient.
- * Algorithm A-1/2 computes eta_d End(X) directly by projected elimination;
- * Algorithms A and B retain the two-Hom computation for comparison.
+ * A-1/2 identifies unshiftable combinations using full presentation pairs;
+ * Algorithms A/B compute End(X) separately for the shift image.
  */
 template <typename Matrix>
 std::vector<Matrix> End_d_0(
     const Matrix& X, const typename Matrix::degree_type& d,
-    bool info = false, HomAlgorithm hom_algorithm = HomAlgorithm::optimised) {
+    bool info = false, HomAlgorithm hom_algorithm = HomAlgorithm::optimised, int threads = 1) {
     Matrix X_d = X;
     X_d.shift(d);
     Matrix X_presentation = X;
     X_presentation.compute_rows_forward();
-    auto End_d = hom_space_coefficients(X_presentation, X_d, hom_algorithm);
-    auto End_0 = hom_algorithm == HomAlgorithm::optimised
-        ? hom_space_shift_image_coefficients(X_presentation, X, X_d)
-        : hom_space_coefficients(X_presentation, X, hom_algorithm);
-    const auto shifted_dimension = End_d.get_num_cols();
-    if (hom_algorithm != HomAlgorithm::optimised) MapCoefficientContext<Matrix>(X_presentation, X_d).normalize(End_0);
-    reduce_quotient_in_place(End_0, End_d);
+    auto [End_d, End_0] = hom_shift_quotient_coefficients(X_presentation, X, X_d, hom_algorithm, false, threads);
+    const auto shifted_dimension = End_d.get_num_cols() + End_0.get_num_cols();
     if (info)
         std::cout << "dim eta End_0 = " << End_0.get_num_cols()
                   << ", dim End_d = " << shifted_dimension
@@ -295,7 +366,7 @@ template <typename Matrix>
 std::vector<Homomorphism<Matrix>> End_d_0(
     const Homomorphism<Matrix>& eta_d,
     const std::vector<Homomorphism<Matrix>>& endomorphism_basis, bool info = false,
-    HomAlgorithm hom_algorithm = HomAlgorithm::optimised) {
+    HomAlgorithm hom_algorithm = HomAlgorithm::optimised, int threads = 1) {
     GRLINA_DEBUG_CHECK(if (!eta_d.domain() || !eta_d.target())
         throw std::invalid_argument("End_d_0 requires X and X_d"));
     auto E = homomorphism_coefficients(endomorphism_basis);
@@ -303,7 +374,7 @@ std::vector<Homomorphism<Matrix>> End_d_0(
         const MapCoefficientContext<Matrix> context(eta_d.domain()->presentation(), eta_d.target()->presentation());
         E.set_num_rows(context.coefficient_rows());
     }
-    auto result = End_d_0_coefficients(eta_d, E, hom_algorithm);
+    auto result = End_d_0_coefficients(eta_d, E, hom_algorithm, threads);
     if (info)
         std::cout << "dim End_0 = " << endomorphism_basis.size()
                   << ", dim End_d = " << result.quotient.get_num_cols() + result.subspace.get_num_cols()
@@ -312,14 +383,14 @@ std::vector<Homomorphism<Matrix>> End_d_0(
     return homomorphisms_from_coefficients(result.quotient, eta_d.domain(), eta_d.target());
 }
 
-/** Compute the same quotient, directly computing eta_d End(X) with A-1/2. */
+/** Compute the same quotient, eliminating unshiftable presentation pairs with A-1/2. */
 template <typename Matrix>
 std::vector<Homomorphism<Matrix>> End_d_0(
     const Homomorphism<Matrix>& eta_d, bool info = false,
-    HomAlgorithm hom_algorithm = HomAlgorithm::optimised) {
+    HomAlgorithm hom_algorithm = HomAlgorithm::optimised, int threads = 1) {
     GRLINA_DEBUG_CHECK(if (!eta_d.domain() || !eta_d.target())
         throw std::invalid_argument("End_d_0 requires X and X_d"));
-    auto result = End_d_0_coefficients(eta_d, hom_algorithm);
+    auto result = End_d_0_coefficients(eta_d, hom_algorithm, threads);
     if (info)
         std::cout << "dim eta End_0 = " << result.subspace.get_num_cols()
                   << ", dim End_d = " << result.quotient.get_num_cols() + result.subspace.get_num_cols()
@@ -469,8 +540,9 @@ template <typename Matrix>
 std::vector<Homomorphism<Matrix>> End_d_0(
     std::shared_ptr<const Module<Matrix>> X,
     const typename Matrix::degree_type& d, bool info = false,
-    HomAlgorithm hom_algorithm = HomAlgorithm::optimised) {
+    HomAlgorithm hom_algorithm = HomAlgorithm::optimised, int threads = 1) {
     GRLINA_DEBUG_CHECK(if (!X) throw std::invalid_argument("End_d_0 requires X"));
+    if (threads < 1) throw std::invalid_argument("Thread count must be positive");
     Matrix X_d_presentation = X->presentation();
     X_d_presentation.shift(d);
     if (X->presentation().get_num_rows() == 0) {
@@ -481,14 +553,9 @@ std::vector<Homomorphism<Matrix>> End_d_0(
 
     Matrix X_presentation = X->presentation();
     X_presentation.compute_rows_forward();
-    auto End_d = hom_space_coefficients(X_presentation, X_d_presentation, hom_algorithm);
-    auto End_0 = hom_algorithm == HomAlgorithm::optimised
-        ? hom_space_shift_image_coefficients(X_presentation, X->presentation(), X_d_presentation)
-        : hom_space_coefficients(X_presentation, X->presentation(), hom_algorithm);
-    const auto shifted_dimension = End_d.get_num_cols();
-    if (hom_algorithm != HomAlgorithm::optimised)
-        MapCoefficientContext<Matrix>(X_presentation, X_d_presentation).normalize(End_0);
-    reduce_quotient_in_place(End_0, End_d);
+    auto [End_d, End_0] = hom_shift_quotient_coefficients(
+        X_presentation, X->presentation(), X_d_presentation, hom_algorithm, false, threads);
+    const auto shifted_dimension = End_d.get_num_cols() + End_0.get_num_cols();
     if (info)
         std::cout << "dim eta End_0 = " << End_0.get_num_cols()
                   << ", dim End_d = " << shifted_dimension
@@ -505,8 +572,8 @@ template <typename Matrix>
 std::vector<Homomorphism<Matrix>> End_d_0(
     std::shared_ptr<Module<Matrix>> X,
     const typename Matrix::degree_type& d, bool info = false,
-    HomAlgorithm hom_algorithm = HomAlgorithm::optimised) {
-    return End_d_0<Matrix>(std::shared_ptr<const Module<Matrix>>(std::move(X)), d, info, hom_algorithm);
+    HomAlgorithm hom_algorithm = HomAlgorithm::optimised, int threads = 1) {
+    return End_d_0<Matrix>(std::shared_ptr<const Module<Matrix>>(std::move(X)), d, info, hom_algorithm, threads);
 }
 
 } // namespace graded_linalg

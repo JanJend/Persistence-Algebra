@@ -258,13 +258,13 @@ public:
         return contains(other) && other.contains(*this);
     }
 
-    Submodule sum(const Submodule& other, bool dense_kernel_pivots = false) const {
+    Submodule sum(const Submodule& other, bool dense_kernel_pivots = false, bool minimize = true) const {
         GRLINA_DEBUG_CHECK(if (parent().get() != other.parent().get())
             throw std::invalid_argument("Submodule sum requires the same parent object"));
         Matrix combined = generator_matrix();
         combined.append_matrix(other.generator_matrix());
         Submodule result(parent(), std::move(combined));
-        result.minimize_generators(true, dense_kernel_pivots);
+        if (minimize) result.minimize_generators(true, dense_kernel_pivots);
         return result;
     }
 

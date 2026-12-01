@@ -90,6 +90,26 @@ struct GridGradedSparseMatrix
         this->compatibly_sorted = matrix.compatibly_sorted;
         this->is_identity = matrix.is_identity;
     }
+    /** Like the (matrix, axes) constructor, but keeps only the axis values the degrees
+     * use and moves the columns. Splitting a presentation into many summands this way
+     * costs memory proportional to each summand rather than a full grid copy per summand.
+     */
+    template <typename OtherScalar, typename Derived>
+    static Self with_used_axes(GradedSparseMatrix<CoordinateDegree<OtherScalar, Dimension>, Index, Derived, Storage>&& matrix,
+                               const Grid& axes) {
+        Self result(matrix.get_num_cols(), matrix.get_num_rows());
+        result.assign_data(std::move(matrix.data));
+        for (Index i = 0; i < matrix.get_num_cols(); ++i)
+            for (std::size_t a = 0; a < Dimension; ++a) result.col_degrees[i][a] = static_cast<Index>(matrix.col_degrees[i][a]);
+        for (Index i = 0; i < matrix.get_num_rows(); ++i)
+            for (std::size_t a = 0; a < Dimension; ++a) result.row_degrees[i][a] = static_cast<Index>(matrix.row_degrees[i][a]);
+        result.compatibly_sorted = matrix.compatibly_sorted;
+        result.is_identity = matrix.is_identity;
+        result.restrict_grid_to_degrees(axes);
+        return result;
+    }
+    /** Drops axis values no degree uses; real degrees are unchanged. */
+    void compact_grid() { restrict_grid_to_degrees(Grid(grid_)); }
     template <typename OtherScalar>
     explicit GridGradedSparseMatrix(const GridGradedSparseMatrix<OtherScalar, Dimension, Index, Storage>& matrix)
         : Base(matrix.get_num_cols(), matrix.get_num_rows(), matrix.col_degrees, matrix.row_degrees) {
@@ -456,6 +476,26 @@ struct GridGradedSparseMatrix
     void to_stream(Output& output, bool header = true) const { to_coordinates().to_stream(output, header); }
 
 private:
+    // The stored degrees index into `axes`; make grid_ the used values of `axes` and re-encode.
+    void restrict_grid_to_degrees(const Grid& axes) {
+        std::array<vec<Index>, Dimension> used;
+        for (const auto* degrees : {&this->col_degrees, &this->row_degrees})
+            for (const auto& degree : *degrees)
+                for (std::size_t a = 0; a < Dimension; ++a) used[a].push_back(degree[a]);
+        Grid compact;
+        for (std::size_t a = 0; a < Dimension; ++a) {
+            std::sort(used[a].begin(), used[a].end());
+            used[a].erase(std::unique(used[a].begin(), used[a].end()), used[a].end());
+            compact[a].reserve(std::max<std::size_t>(used[a].size(), 1));
+            for (Index i : used[a]) compact[a].push_back(axes[a][static_cast<std::size_t>(i)]);
+            if (compact[a].empty()) compact[a].push_back(Scalar{});
+        }
+        for (auto* degrees : {&this->col_degrees, &this->row_degrees})
+            for (auto& degree : *degrees)
+                for (std::size_t a = 0; a < Dimension; ++a)
+                    degree[a] = static_cast<Index>(std::lower_bound(used[a].begin(), used[a].end(), degree[a]) - used[a].begin());
+        grid_ = std::move(compact);
+    }
     template <typename OtherScalar>
     static vec<GridD> convert_degrees(const vec<CoordinateDegree<OtherScalar, Dimension>>& degrees) {
         vec<GridD> result(degrees.size());

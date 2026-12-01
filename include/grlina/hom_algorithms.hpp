@@ -26,7 +26,6 @@
 #include "grlina/matrices/r2.hpp"
 #include "grlina/matrices/sparse.hpp"
 #include <cstdlib>
-#include <map>
 #include <utility>
 #include <random>
 #include <vector>
@@ -53,6 +52,16 @@ inline const char* hom_algorithm_name(HomAlgorithm algorithm) {
 
 template<typename index>
 using Hom_space_temp = std::pair< SparseMatrix<index>, vec<std::pair<index,index>> >;
+
+/** A-1/2 solutions before projecting away P. Positions below q_variables
+ * encode Q; the remaining positions encode P. Pure-P solutions are retained.
+ */
+template<class Index>
+struct HomPresentationSpace {
+    SparseMatrix<Index> basis;
+    vec<std::pair<Index, Index>> positions;
+    Index q_variables = 0;
+};
 
 
 /** Optional check for manually supplied f0; trusted constructors need not call it.
@@ -119,6 +128,57 @@ vec<index>index_pair_to_position(index row_index,
     return result;
 }
 
+/** Algorithm B system A^t (x) coker B. Returns S and, per generator i of A, the
+ * generators of B mapping to the basis of (coker B)_{deg i} that indexes column
+ * block i of S. Local cokernels at all degrees of A are independent jobs.
+ */
+template <typename D, typename index, typename DERIVED, typename Storage>
+std::pair<SparseMatrix<index>, array<index>> hom_exactness_system(
+    const GradedSparseMatrix<D, index, DERIVED, Storage>& A,
+    const GradedSparseMatrix<D, index, DERIVED, Storage>& B, int threads = 1) {
+    const std::size_t num_gens = A.get_num_rows();
+    const std::size_t num_degrees = num_gens + A.get_num_cols();
+    vec<SparseMatrix<index, Storage>> B_local_spaces(num_degrees);
+    // gens below the degree, and the (local!) subset of them mapping to a basis.
+    vec<std::pair<vec<index>, vec<index>>> B_local_basislifts(num_degrees);
+    parallel_for(num_degrees, threads, [&](std::size_t p) {
+        auto [presentation, gens] = B.map_at_degree_pair(
+            p < num_gens ? A.row_degrees[p] : A.col_degrees[p - num_gens]);
+        vec<index> basisLift;
+        B_local_spaces[p] = presentation.coKernel(false, &basisLift);
+        B_local_basislifts[p] = {std::move(gens), std::move(basisLift)};
+    });
+
+    array<index> S_column_partition(num_gens);
+    vec<index> column_offsets(num_gens + 1, 0), row_offsets(A.get_num_cols() + 1, 0);
+    for (std::size_t i = 0; i < num_gens; ++i) {
+        // The global indices corresponding to a basis of Y_(deg g_i)
+        S_column_partition[i] = vec_restriction(B_local_basislifts[i].first, B_local_basislifts[i].second);
+        column_offsets[i + 1] = column_offsets[i] + S_column_partition[i].size();
+    }
+    for (std::size_t j = 0; j < A.get_num_cols(); ++j)
+        row_offsets[j + 1] = row_offsets[j] + B_local_basislifts[num_gens + j].second.size();
+
+    SparseMatrix<index> S(column_offsets.back(), 0, array<index>(column_offsets.back(), vec<index>()));
+    S.set_num_rows(row_offsets.back());
+    // building the matrix A^t \otimes B_*, one column block per generator of A
+    parallel_for(num_gens, threads, [&](std::size_t i) {
+        for (index j : A._rows[i]) {
+            auto& targetBasis = B_local_basislifts[num_gens + j];
+            auto& targetSpace = B_local_spaces[num_gens + j];
+            GRLINA_ASSERT(targetSpace.get_num_cols() == targetBasis.first.size());
+            GRLINA_ASSERT(targetSpace.get_num_rows() == targetBasis.second.size());
+            // Which generators below deg(r_j) form the basis of the source vector space.
+            vec<index> image_of_basis_indices = get_index_vector<index, index>(targetBasis.first, S_column_partition[i]);
+            // The map (coker B)_{gen[i]->rel[j]} is targetSpace restricted to image_of_basis_indices.
+            for (std::size_t k = 0; k < image_of_basis_indices.size(); ++k)
+                for (index entry : targetSpace.data[image_of_basis_indices[k]])
+                    S.data[column_offsets[i] + k].push_back(entry + row_offsets[j]);
+        }
+    });
+    return {std::move(S), std::move(S_column_partition)};
+}
+
 /**
  * @brief Returns the basis of Hom(A, B) as a vector of graded matrices.
  *
@@ -137,7 +197,8 @@ vec<DERIVED> hom_space_basis_new(
     const bool info = false,
     const bool reduce_lift_duplicates = false,
     const std::size_t max_basis_size = 100000, // Zero permits any dimension; caller enforces resource limits.
-    Hom_space_temp<index>* coefficient_basis = nullptr // Exactness kernel without expanding its maps.
+    Hom_space_temp<index>* coefficient_basis = nullptr, // Exactness kernel without expanding its maps.
+    int threads = 1 // Exactness only: local cokernels, system assembly and map conversion.
     ) {
     if (coefficient_basis && !use_hom_exactness)
         throw std::invalid_argument("Compressed legacy Hom output requires the exactness algorithm");
@@ -149,7 +210,7 @@ vec<DERIVED> hom_space_basis_new(
         auto target = grid_B.to_coordinates();
         source.compute_rows_forward();
         auto lifts = hom_space_basis_new(source, target, use_hom_exactness, info,
-                                         reduce_lift_duplicates, max_basis_size, coefficient_basis);
+                                         reduce_lift_duplicates, max_basis_size, coefficient_basis, threads);
         auto axes = grid_A.grid_;
         for (std::size_t axis = 0; axis < axes.size(); ++axis)
             axes[axis].insert(axes[axis].end(), grid_B.grid_[axis].begin(), grid_B.grid_[axis].end());
@@ -258,78 +319,9 @@ vec<DERIVED> hom_space_basis_new(
     //  Hom(A.target, coker B)_0 -(A^t)-> Hom(A.domain, coker B)_0
     } else {
 
-        vec<SparseMatrix<index, Storage>> B_local_spaces;
-        B_local_spaces.reserve(A.get_num_rows() + A.get_num_cols());
-        vec< std::pair<vec<index>, vec<index>> > B_local_basislifts =  vec< std::pair<vec<index>, vec<index>> >();
-        B_local_basislifts.reserve(A.get_num_rows() + A.get_num_cols());
-
-        // Setting up all structure maps for coker B
-        array<index> S_column_partition = array<index>();
-        index S_num_col = 0;
-        for(size_t p = 0; p < A.get_num_rows() + A.get_num_cols(); p++){
-            SparseMatrix<index, Storage> presentation;
-            vec<index> gens; // the set of generators which appear before the selected degree.
-            if(p < A.get_num_rows()){
-                std::tie(presentation, gens) = B.map_at_degree_pair(A.row_degrees[p]);
-            } else {
-                std::tie(presentation, gens) = B.map_at_degree_pair(A.col_degrees[p - A.get_num_rows()]);             
-            }
-            vec<index> basisLift; // Will contain a set of indices, which indicates a minimal set of (local!) generators that maps to a basis of the local vector space
-            B_local_spaces.emplace_back(presentation.coKernel(false, &basisLift));
-            B_local_basislifts.push_back(std::make_pair(gens, basisLift));
-            if(p < A.get_num_rows()){
-                S_num_col += basisLift.size();
-            }
-        }
-        SparseMatrix<index> S(S_num_col, 0, array<index>(S_num_col, vec<index>()));
-        index S_column_counter = 0;
-        index S_row_counter = 0;
-        
-        // building the matrix A^t \otimes B_*
-        for(size_t i = 0; i < A.get_num_rows(); i++){
-            S_row_counter = 0;
-            std::pair< vec<index>, vec<index> >& sourceBasis = B_local_basislifts[i];
-            GRLINA_ASSERT(B_local_spaces[i].get_num_cols() == sourceBasis.first.size());
-            GRLINA_ASSERT(B_local_spaces[i].get_num_rows() == sourceBasis.second.size());
-            auto itA = A._rows[i].begin();
-            // The following will store the global indices corresponding to a basis of Y_(deg g_i)
-            S_column_partition.push_back(vec_restriction(sourceBasis.first, sourceBasis.second));
-            for(size_t j = 0; j < A.get_num_cols(); j++){
-                if(itA == A._rows[i].end()){
-                    break;
-                } else if (*itA > j) {
-                    index j_shift = A.get_num_rows()+j;
-				    auto& targetBasis = B_local_basislifts[j_shift];
-                    S_row_counter += targetBasis.second.size();
-                    continue;
-                } else {
-                GRLINA_ASSERT(*itA == j);
-                itA++;
-                index j_shift = A.get_num_rows()+j;
-				auto& targetBasis = B_local_basislifts[j_shift];
-                auto& targetSpace = B_local_spaces[j_shift];
-				GRLINA_ASSERT(targetSpace.get_num_cols() == targetBasis.first.size());
-                GRLINA_ASSERT(targetSpace.get_num_rows() == targetBasis.second.size());
-				vec<index> image_of_basis_indices = get_index_vector<index, index>(targetBasis.first, S_column_partition[i]);
-                // ^ First computes the actual indices of the genertors which form a basis of the source vector space.
-                // Then computes which subset of the generators of the target this corresponds to.
-                
-                GRLINA_ASSERT(image_of_basis_indices.size() == sourceBasis.second.size());
-				// auto local_map = targetSpace.restricted_domain_copy(image_of_basis_indices);
-                // The map (coker B)_{gen[i]->rel[j]} is now given by targetSpace restricted to image_of_basis_indices
-                // Since we need to translate this in S, add column and row counter
-                for(index k = 0; k < image_of_basis_indices.size(); k++){
-                    auto& basis_vector = image_of_basis_indices[k];
-                    for(index entry : targetSpace.data[basis_vector]){
-                        S.data[S_column_counter + k].push_back(entry+S_row_counter);
-                    }
-                }
-                S_row_counter += targetBasis.second.size();
-                }
-            }
-            S_column_counter += S_column_partition[i].size();
-        }
-        S.set_num_rows(S_row_counter);
+        SparseMatrix<index> S;
+        array<index> S_column_partition;
+        std::tie(S, S_column_partition) = hom_exactness_system(A, B, threads);
 
         if(info){
             system_stats(timer, "Alg_B", S);
@@ -355,11 +347,10 @@ vec<DERIVED> hom_space_basis_new(
             return result;
         }
         // Translating the vectors to matrices.
-        // TO-DO: The following could easily be parallelised
-        for(auto f_vec : K.data){
-            DERIVED new_Q(A.get_num_rows(), B.get_num_rows(), A.row_degrees, B.row_degrees);
-            result.emplace_back(std::move(new_Q));
-            auto& Q = result.back();
+        vec<std::optional<DERIVED>> maps(K.get_num_cols());
+        parallel_for(maps.size(), threads, [&](std::size_t m) {
+            const auto& f_vec = K.data[m];
+            auto& Q = maps[m].emplace(A.get_num_rows(), B.get_num_rows(), A.row_degrees, B.row_degrees);
             Q.resize_data(A.get_num_rows());
             auto it = f_vec.begin();
             index column_counter = 0;
@@ -375,7 +366,9 @@ vec<DERIVED> hom_space_basis_new(
                 }
                 column_counter += S_column_partition[i].size();
             }
-        }
+        });
+        result.reserve(maps.size());
+        for (auto& Q : maps) result.push_back(std::move(*Q));
     }
 
     return result;
@@ -413,103 +406,31 @@ template <typename D, typename index, typename DERIVED, typename Storage>
 SparseMatrix<index> Alg_B_test(
     const GradedSparseMatrix<D, index, DERIVED, Storage>& A,
     const GradedSparseMatrix<D, index, DERIVED, Storage>& B,
-    const bool info = false
+    const bool info = false,
+    int threads = 1
     ) {
 
     boost::timer::cpu_timer timer;
     if(info){
         timer.start();
     }
-    vec<DERIVED> result = vec<DERIVED>();
     GRLINA_DEBUG_CHECK(if(!A.rows_computed){
         std::cerr << "Warning: Rows of A must be computed before usage." << std::endl;
         std::abort();
     });
 
-        vec<SparseMatrix<index, Storage>> B_local_spaces;
-        B_local_spaces.reserve(A.get_num_rows() + A.get_num_cols());
-        vec< std::pair<vec<index>, vec<index>> > B_local_basislifts =  vec< std::pair<vec<index>, vec<index>> >();
-        B_local_basislifts.reserve(A.get_num_rows() + A.get_num_cols());
+    auto S = hom_exactness_system(A, B, threads).first;
 
-        // Setting up all structure maps for coker B
-        array<index> S_column_partition = array<index>();
-        index S_num_col = 0;
-        for(size_t p = 0; p < A.get_num_rows() + A.get_num_cols(); p++){
-            SparseMatrix<index, Storage> presentation;
-            vec<index> gens; // the set of generators which appear before the selected degree.
-            if(p < A.get_num_rows()){
-                std::tie(presentation, gens) = B.map_at_degree_pair(A.row_degrees[p]);
-            } else {
-                std::tie(presentation, gens) = B.map_at_degree_pair(A.col_degrees[p - A.get_num_rows()]);             
-            }
-            vec<index> basisLift; // Will contain a set of indices, which indicates a minimal set of (local!) generators that maps to a basis of the local vector space
-            B_local_spaces.emplace_back(presentation.coKernel(false, &basisLift));
-            B_local_basislifts.push_back(std::make_pair(gens, basisLift));
-            if(p < A.get_num_rows()){
-                S_num_col += basisLift.size();
-            }
-        }
-        SparseMatrix<index> S(S_num_col, 0, array<index>(S_num_col, vec<index>()));
-        index S_column_counter = 0;
-        index S_row_counter = 0;
-        
-        // building the matrix A^t \otimes B_*
-        for(size_t i = 0; i < A.get_num_rows(); i++){
-            S_row_counter = 0;
-            std::pair< vec<index>, vec<index> >& sourceBasis = B_local_basislifts[i];
-            GRLINA_ASSERT(B_local_spaces[i].get_num_cols() == sourceBasis.first.size());
-            GRLINA_ASSERT(B_local_spaces[i].get_num_rows() == sourceBasis.second.size());
-            auto itA = A._rows[i].begin();
-            // The following will store the global indices corresponding to a basis of Y_(deg g_i)
-            S_column_partition.push_back(vec_restriction(sourceBasis.first, sourceBasis.second));
-            for(size_t j = 0; j < A.get_num_cols(); j++){
-                if(itA == A._rows[i].end()){
-                    break;
-                } else if (*itA > j) {
-                    index j_shift = A.get_num_rows()+j;
-				    auto& targetBasis = B_local_basislifts[j_shift];
-                    S_row_counter += targetBasis.second.size();
-                    continue;
-                } else {
-                GRLINA_ASSERT(*itA == j);
-                itA++;
-                index j_shift = A.get_num_rows()+j;
-				auto& targetBasis = B_local_basislifts[j_shift];
-                auto& targetSpace = B_local_spaces[j_shift];
-				GRLINA_ASSERT(targetSpace.get_num_cols() == targetBasis.first.size());
-                GRLINA_ASSERT(targetSpace.get_num_rows() == targetBasis.second.size());
-				vec<index> image_of_basis_indices = get_index_vector<index, index>(targetBasis.first, S_column_partition[i]);
-                // ^ First computes the actual indices of the genertors which form a basis of the source vector space.
-                // Then computes which subset of the generators of the target this corresponds to.
-                
-                GRLINA_ASSERT(image_of_basis_indices.size() == sourceBasis.second.size());
-				// auto local_map = targetSpace.restricted_domain_copy(image_of_basis_indices);
-                // The map (coker B)_{gen[i]->rel[j]} is now given by targetSpace restricted to image_of_basis_indices
-                // Since we need to translate this in S, add column and row counter
-                for(index k = 0; k < image_of_basis_indices.size(); k++){
-                    auto& basis_vector = image_of_basis_indices[k];
-                    for(index entry : targetSpace.data[basis_vector]){
-                        S.data[S_column_counter + k].push_back(entry+S_row_counter);
-                    }
-                }
-                S_row_counter += targetBasis.second.size();
-                }
-            }
-            S_column_counter += S_column_partition[i].size();
-        }
-        S.set_num_rows(S_row_counter);
+    if(info){
+        system_stats(timer, "Alg_B", S);
+    }
 
-        if(info){
-            system_stats(timer, "Alg_B", S);
-        }
+    SparseMatrix<index> K = S.kernel();
 
-        SparseMatrix<index> K = S.kernel();
-
-        if(info){
-            timer.stop();
-            std::cout << "  time to solve: " << timer.elapsed().wall * 1e-6 << "ms" << std::endl;
-            // std::cout << "Dimension of hom-space: " << K.get_num_cols() << std::endl;
-        }
+    if(info){
+        timer.stop();
+        std::cout << "  time to solve: " << timer.elapsed().wall * 1e-6 << "ms" << std::endl;
+    }
 
     return K;
 }
@@ -527,7 +448,7 @@ SparseMatrix<index> Alg_B_test(
 template <typename D, typename index, typename DERIVED, typename Storage>
 std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_optimised(const GradedSparseMatrix<D, index, DERIVED, Storage>& A, const GradedSparseMatrix<D, index, DERIVED, Storage>& B,
     const vec<index>& row_indices_A = vec<index>(), const vec<index>& row_indices_B = vec<index>(),
-    const bool info = false);
+    const bool info = false, int threads = 1);
 
 
 /**
@@ -543,7 +464,7 @@ std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_optimise
 template <typename D, typename index, typename DERIVED, typename Storage>
 std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_full_restriction(const GradedSparseMatrix<D, index, DERIVED, Storage>& A, const GradedSparseMatrix<D, index, DERIVED, Storage>& B,
     const vec<index>& row_indices_A = vec<index>(), const vec<index>& row_indices_B = vec<index>(),
-    const bool info = false)  {
+    const bool info = false, int threads = 1)  {
     
     GRLINA_ASSERT(A.rows_computed);
     boost::timer::cpu_timer timer;
@@ -557,18 +478,20 @@ std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_full_res
     index S_index = 0;
 
     // TO-DO: Right now we compute map_at_degree possibly multiple times! This could be optimised.
-    for(index i = 0; i < A.get_num_rows(); i++) {
+    vec<vec<index>> basislifts(A.get_num_rows());
+    parallel_for(basislifts.size(), threads, [&](std::size_t i) {
         // Compute the target space B_alpha for each generator of A to minimise the number of variables.
         auto [B_alpha, rows_alpha] = B.map_at_degree_pair(A.row_degrees[i], false);
-        vec<index> basislift;
         if(row_indices_B.size() != 0){
-            basislift = B_alpha.coKernel_basis(rows_alpha, row_indices_B );
+            basislifts[i] = B_alpha.coKernel_basis(rows_alpha, row_indices_B );
         } else {
-            basislift = B_alpha.coKernel_basis_local(rows_alpha);
+            basislifts[i] = B_alpha.coKernel_basis_local(rows_alpha);
         }
+    });
 
+    for(index i = 0; i < A.get_num_rows(); i++) {
         // Then add the effect of all row-operations from A to B (modulo the image of B).
-        for(index j : basislift) {
+        for(index j : basislifts[i]) {
             S.data.push_back(vec<index>());
     	    variable_positions.push_back(std::make_pair(i, j));
             for(auto rit = A._rows[i].rbegin(); rit != A._rows[i].rend(); rit++){
@@ -593,19 +516,20 @@ std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_full_res
     }
     DERIVED B_copy = B;
     DERIVED O = B_copy.graded_kernel();
+    // Compute the target space O_alpha for each relation of A to minimise the number of variables.
+    vec<vec<index>> relation_basislifts(A.get_num_cols());
+    parallel_for(relation_basislifts.size(), threads, [&](std::size_t i) {
+        auto [O_alpha, rows_alpha] = O.map_at_degree_pair(A.col_degrees[i], false);
+        relation_basislifts[i] = O_alpha.coKernel_basis_local(rows_alpha);
+    });
     // Then all column-operations from B to A, again restricted by the basislift
     for(index i = A.get_num_cols()-1; i > -1; i--){
-
-        // Compute the target space O_alpha for each relation of A to minimise the number of variables.
-        auto [O_alpha, rows_alpha] = O.map_at_degree_pair(A.col_degrees[i], false);
-        vec<index> basislift = O_alpha.coKernel_basis_local(rows_alpha);
-        
          // Then add the effect of all row-operations from A to B (modulo the image of B).
-        for(index j : basislift) {
+        for(index j : relation_basislifts[i]) {
             S.data.push_back(vec<index>());
             for(index row_index : B.data[j]){
                 if(row_indices_B.size() != 0){
-                    S.data[S_index].emplace_back(linearise_position_reverse_ext(i, row_map[row_index], A.get_num_cols(), B.get_num_rows()));
+                    S.data[S_index].emplace_back(linearise_position_reverse_ext(i, row_map.at(row_index), A.get_num_cols(), B.get_num_rows()));
                 } else {
                     S.data[S_index].emplace_back(linearise_position_reverse_ext(i, row_index, A.get_num_cols(), B.get_num_rows()));
                 }
@@ -970,19 +894,20 @@ Hom_space_temp<index> hom_alpha(const GradedSparseMatrix<D, index, DERIVED, Stor
 template<class Storage = DefaultSparseStorage<std::ptrdiff_t>, class Matrix>
 SparseMatrix<std::ptrdiff_t, Storage> hom_basis_coefficients(
     const Hom_space_temp<matrix_index_t<Matrix>>& hom,
-    const Matrix& source, const Matrix& target) {
-    const MapCoefficientContext<Matrix> context(source, target);
+    const Matrix& source, const Matrix& target, int threads = 1) {
+    const MapCoefficientContext<Matrix> context(source, target, threads);
     SparseMatrix<std::ptrdiff_t, Storage> result(hom.first.get_num_cols(), context.coefficient_rows());
-    result.resize_data(hom.first.get_num_cols());
-    for (matrix_index_t<Matrix> j = 0; j < hom.first.get_num_cols(); ++j) {
+    vec<vec<std::ptrdiff_t>> columns(hom.first.get_num_cols());
+    parallel_for(columns.size(), threads, [&](std::size_t j) {
         vec<std::ptrdiff_t> entries;
         for (auto variable : hom.first.column(j)) {
             const auto [c, r] = hom.second[variable];
             entries.push_back(std::ptrdiff_t(c) * context.rows() + r);
         }
         std::sort(entries.begin(), entries.end());
-        result.set_col(j, context.normal(entries));
-    }
+        columns[j] = context.normal(entries);
+    });
+    result.assign_data(std::move(columns));
     result.column_reduction_triangular(true);
     return result;
 }
@@ -994,38 +919,32 @@ SparseMatrix<std::ptrdiff_t, Storage> hom_basis_coefficients(
 template<class Storage = DefaultSparseStorage<std::ptrdiff_t>, class Matrix>
 SparseMatrix<std::ptrdiff_t, Storage> hom_space_coefficients(
     const Matrix& source, const Matrix& target,
-    HomAlgorithm algorithm = HomAlgorithm::optimised, bool info = false) {
+    HomAlgorithm algorithm = HomAlgorithm::optimised, bool info = false, int threads = 1) {
+    if (threads < 1) throw std::invalid_argument("Thread count must be positive");
     if constexpr (matrix_grid_backed_v<Matrix>) {
         auto A = source.to_coordinates();
         const auto B = target.to_coordinates();
         A.compute_rows_forward();
-        return hom_space_coefficients<Storage>(A, B, algorithm, info);
+        return hom_space_coefficients<Storage>(A, B, algorithm, info, threads);
     } else {
         using Index = matrix_index_t<Matrix>;
         Hom_space_temp<Index> hom;
         switch (algorithm) {
         case HomAlgorithm::optimised:
-            hom = hom_space_optimised(source, target, vec<Index>{}, vec<Index>{}, info);
+            hom = hom_space_optimised(source, target, vec<Index>{}, vec<Index>{}, info, threads);
             break;
         case HomAlgorithm::full_restriction:
             if constexpr (has_matrix_graded_kernel<Matrix>::value)
-                hom = hom_space_full_restriction(source, target, vec<Index>{}, vec<Index>{}, info);
+                hom = hom_space_full_restriction(source, target, vec<Index>{}, vec<Index>{}, info, threads);
             else throw std::logic_error("Full-restriction Hom requires a graded kernel");
             break;
         case HomAlgorithm::hom_exactness:
-            hom_space_basis_new(source, target, true, info, true, 0, &hom);
+            hom_space_basis_new(source, target, true, info, true, 0, &hom, threads);
             break;
         default: throw std::invalid_argument("Unknown Hom algorithm");
         }
-        return hom_basis_coefficients<Storage>(hom, source, target);
+        return hom_basis_coefficients<Storage>(hom, source, target, threads);
     }
-}
-
-template<class Storage = DefaultSparseStorage<std::ptrdiff_t>, class Matrix>
-SparseMatrix<std::ptrdiff_t, Storage> hom_space_shift_image_coefficients(
-    const Matrix& source, const Matrix& target, const Matrix& shifted_target, bool info = false) {
-    return hom_basis_coefficients<Storage>(
-        hom_space_shift_image(source, target, shifted_target, info), source, shifted_target);
 }
 
 /** Matrix-only adapter, with no per-map grades or module pointers. Large
@@ -1056,10 +975,10 @@ std::vector<SparseMatrix<matrix_index_t<Matrix>, Storage>> hom_space_basis_ungra
 
 // Optimised Hom-space algorithms share the same matrix-level interface.
 namespace graded_linalg {
-template<class Matrix>
+template<bool KeepPresentationPairs = false, class Matrix>
 auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
     const vec<matrix_index_t<Matrix>>& row_indices_A = vec<matrix_index_t<Matrix>>(), const vec<matrix_index_t<Matrix>>& row_indices_B = vec<matrix_index_t<Matrix>>(),
-    const bool info = false, const Matrix* image_target = nullptr)  {
+    const bool info = false, int threads = 1)  {
     using index = matrix_index_t<Matrix>;
     using D = typename Matrix::degree_type;
     using StoredDT = Degree_traits<base_degree<Matrix>>;
@@ -1086,8 +1005,8 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
     S.data.reserve( A.get_num_rows() + B.get_num_rows() + 1);
     index S_index = 0;
 
-    // TO-DO: Right now we compute map_at_degree possibly multiple times! This could be optimised.
-    for(index i = 0; i < A.get_num_rows(); i++) {
+    vec<vec<index>> basislifts(A.get_num_rows());
+    parallel_for(basislifts.size(), threads, [&](std::size_t i) {
         // Compute the target space B_alpha for each generator of A to minimise the number of variables.
         auto [B_alpha, rows_alpha] = [&] {
             if constexpr (matrix_grid_backed_v<Matrix>)
@@ -1095,62 +1014,41 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
                     : query_matrix_degree(B, geometric_degree(A, A.row_degrees[i])), false);
             else return B.map_at_degree_pair(A.row_degrees[i], false);
         }();
-        vec<index> basislift;
+        // Only the pivot rows are needed, and triangular reduction finds the same ones.
+        B_alpha.column_reduction_triangular();
         if(row_indices_B.size() != 0){
-            basislift = B_alpha.coKernel_basis(rows_alpha, row_indices_B );
+            basislifts[i] = B_alpha.coKernel_basis(rows_alpha, row_indices_B, true);
         } else {
-            basislift = B_alpha.coKernel_basis_local(rows_alpha);
+            basislifts[i] = B_alpha.coKernel_basis_local(rows_alpha, true);
         }
-
+    });
+    vec<index> offsets(basislifts.size() + 1, 0);
+    for (std::size_t i = 0; i < basislifts.size(); ++i) offsets[i + 1] = offsets[i] + basislifts[i].size();
+    S_index = offsets.back();
+    S.resize_data(S_index);
+    variable_positions.resize(S_index);
+    parallel_for(basislifts.size(), threads, [&](std::size_t i) {
+        auto position = offsets[i];
         // Then add the effect of all row-operations from A to B (modulo the image of B).
-        for(index j : basislift) {
-            S.data.push_back(vec<index>());
-    	    variable_positions.push_back(std::make_pair(i, j));
+        for(index j : basislifts[i]) {
+            variable_positions[position] = std::make_pair(index(i), j);
             for(auto rit = A._rows[i].rbegin(); rit != A._rows[i].rend(); rit++){
                 auto& column_index = *rit;
-                S.data[S_index].emplace_back(linearise_position_reverse_ext(column_index, j, A.get_num_cols(), B.get_num_rows()));
+                S.data[position].emplace_back(linearise_position_reverse_ext(column_index, j, A.get_num_cols(), B.get_num_rows()));
             }
-            S_index++;
+            ++position;
         }
-    }
+    });
     
     index row_op_threshold = S_index;
     GRLINA_ASSERT( variable_positions.size() == S_index );
 
     if(row_op_threshold == 0){
         // If there are no row-operations, then the hom-space is zero.
-        return std::make_pair( SparseMatrix<index>(0,0), variable_positions);
-    }
-
-    // For a canonical target shift, carry only the shifted, normalized Q values
-    // through elimination, rather than all coordinates of a kernel basis.
-    SparseMatrix<index> projection(0, 0);
-    vec<std::pair<index, index>> image_positions;
-    if (image_target) {
-        GRLINA_DEBUG_CHECK(if (!row_indices_A.empty() || !row_indices_B.empty())
-            throw std::invalid_argument("Shift image requires original presentation coordinates"));
-        const auto degrees = geometric_row_degrees(A);
-        const auto reducers = prepare_target_relation_reducers(*image_target, degrees);
-        std::map<std::pair<index, index>, index> coordinates;
-        for (const auto& [column, row] : variable_positions) {
-            vec<index> normal{row};
-            const auto& reducer = reducers.at(degrees[column]);
-            const auto pivot = reducer.pivots.find(row);
-            if (pivot != reducer.pivots.end())
-                Column_traits<vec<index>, index>::add_to(reducer.column(pivot->second), normal);
-            for (index entry : normal) coordinates.try_emplace({column, entry}, 0);
-            projection.append_col(std::move(normal));
-        }
-        if (coordinates.empty())
-            return std::make_pair(SparseMatrix<index>(0, 0), image_positions);
-        for (auto& [position, coordinate] : coordinates) {
-            coordinate = static_cast<index>(image_positions.size());
-            image_positions.push_back(position);
-        }
-        for (index j = 0; j < row_op_threshold; ++j)
-            for (auto& row : projection.data[j])
-                row = coordinates.at({variable_positions[j].first, row});
-        projection.set_num_rows(static_cast<index>(image_positions.size()));
+        if constexpr (KeepPresentationPairs)
+            return HomPresentationSpace<index>{SparseMatrix<index>(0,0), std::move(variable_positions), 0};
+        else
+            return std::make_pair(SparseMatrix<index>(0,0), std::move(variable_positions));
     }
 
     std::unordered_map<index, index> row_map;
@@ -1158,22 +1056,32 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
         row_map = shiftIndicesMap(row_indices_B );
     }
 
-    // Then all column-operations from B to A
-    for(index i = A.get_num_cols()-1; i > -1; i--){
-        for(index j = 0; j < B.get_num_cols(); j++){
-            if(source_above_target(A.col_degrees[i], B.col_degrees[j])){
-                S.data.push_back(vec<index>());
-                for(index row_index : B.data[j]){
-                    if(row_indices_B.size() != 0){
-                        S.data[S_index].emplace_back(linearise_position_reverse_ext(i, row_map[row_index], A.get_num_cols(), B.get_num_rows()));
-                    } else {
-                        S.data[S_index].emplace_back(linearise_position_reverse_ext(i, row_index, A.get_num_cols(), B.get_num_rows()));        
-                    }
-                }
-                S_index++;
-            }
-        }
+    // Prepare admissible P columns independently, then retain the historical
+    // reverse source-relation order in the assembled system.
+    vec<vec<index>> admissible(A.get_num_cols());
+    parallel_for(admissible.size(), threads, [&](std::size_t i) {
+        for (index j = 0; j < B.get_num_cols(); ++j)
+            if (source_above_target(A.col_degrees[i], B.col_degrees[j])) admissible[i].push_back(j);
+    });
+    vec<index> p_offsets(admissible.size());
+    for (std::size_t i = admissible.size(); i-- > 0;) {
+        p_offsets[i] = S_index;
+        S_index += admissible[i].size();
     }
+    S.resize_data(S_index);
+    if constexpr (KeepPresentationPairs) variable_positions.resize(S_index);
+    const auto& fixed_row_map = row_map;
+    parallel_for(admissible.size(), threads, [&](std::size_t i) {
+        auto position = p_offsets[i];
+        for (auto j : admissible[i]) {
+            if constexpr (KeepPresentationPairs) variable_positions[position] = {index(i), j};
+            for (index row_index : B.column(j)) {
+                const auto row = row_indices_B.empty() ? row_index : fixed_row_map.at(row_index);
+                S.data[position].push_back(linearise_position_reverse_ext(index(i), row, A.get_num_cols(), B.get_num_rows()));
+            }
+            ++position;
+        }
+    });
 
     S.compute_num_cols();
 
@@ -1189,18 +1097,8 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
         system_stats(timer, "Mixed", S, equation_counter);
     }
 
-    SparseMatrix<index> K;
-    if (image_target) {
-        // The P variables have zero payload. Zero columns of the reduced system
-        // carry precisely T(ker(QA-BP)), including corrections killed by eta.
-        projection.resize_data(S.get_num_cols());
-        projection.compute_num_cols();
-        vec<index> zero_columns;
-        S.column_reduction_triangular_with_memory(projection, zero_columns);
-        K = projection.restricted_domain_copy(zero_columns);
-        variable_positions = std::move(image_positions);
-    } else {
-        K = S.kernel();
+    auto K = S.kernel();
+    if constexpr (!KeepPresentationPairs) {
         K.cull_columns(row_op_threshold, false);
         K.compute_num_cols();
     }
@@ -1211,7 +1109,7 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
         timer.start();
     }
 
-    K.column_reduction_triangular(true);
+    if constexpr (!KeepPresentationPairs) K.column_reduction_triangular(true);
 
     if(info){
         timer.stop();
@@ -1219,7 +1117,137 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
         // std::cout << "Dimension of hom-space: " << K.get_num_cols() << std::endl;
     }
 
-    return std::make_pair(K, variable_positions);
+    if constexpr (KeepPresentationPairs)
+        return HomPresentationSpace<index>{std::move(K), std::move(variable_positions), row_op_threshold};
+    else
+        return std::make_pair(std::move(K), std::move(variable_positions));
+}
+
+/** Return {quotient, image} for
+ * Hom(source, shifted_target) / eta Hom(source, target).
+ * Trusted input: shifted_target is a nonnegative canonical shift of target,
+ * with identical presentation coefficients and basis order. Compute the source
+ * row cache first. Output columns use the hom_space_coefficients encoding.
+ *
+ * A-1/2 is solved ONCE at the shifted grades, retaining complete (Q,P) pairs,
+ * including pure-P syzygies. Append zero-inducing pairs (N H, H M), where
+ * M=source and N=shifted_target. These span all changes of representative not
+ * present in the sharp Q restriction. Project pairs onto Q/P entries forbidden
+ * before shifting, and eliminate ONLY those entries, carrying normalized Q as
+ * payload. Payloads over zero columns span exactly the canonical-shift image:
+ * their pairs unshift, and every ordinary map has a representative among them.
+ * Finally remove that image from the shifted Hom space to return the quotient.
+ * Algorithms A/B retain the independent two-Hom computation.
+ */
+template<class Storage = DefaultSparseStorage<std::ptrdiff_t>, class Matrix>
+std::pair<SparseMatrix<std::ptrdiff_t, Storage>, SparseMatrix<std::ptrdiff_t, Storage>>
+hom_shift_quotient_coefficients(
+    const Matrix& source, const Matrix& target, const Matrix& shifted_target,
+    HomAlgorithm algorithm = HomAlgorithm::optimised, bool info = false, int threads = 1) {
+    if (threads < 1) throw std::invalid_argument("Thread count must be positive");
+    using Coefficients = SparseMatrix<std::ptrdiff_t, Storage>;
+    if constexpr (matrix_grid_backed_v<Matrix>) {
+        auto A = source.to_coordinates();
+        const auto B = target.to_coordinates(), shifted_B = shifted_target.to_coordinates();
+        A.compute_rows_forward();
+        return hom_shift_quotient_coefficients<Storage>(A, B, shifted_B, algorithm, info, threads);
+    } else {
+        GRLINA_DEBUG_CHECK(if (target.get_num_rows() != shifted_target.get_num_rows() ||
+                              target.get_num_cols() != shifted_target.get_num_cols())
+            throw std::invalid_argument("Shift quotient requires the same target presentation bases"));
+        const MapCoefficientContext<Matrix> context(source, shifted_target, threads);
+        if (algorithm != HomAlgorithm::optimised) {
+            auto solve = [&](const Matrix& destination, int workers) {
+                return hom_space_coefficients<Storage>(source, destination, algorithm, info, workers);
+            };
+            auto pending = threads > 1 ? std::async(std::launch::async, [&] {
+                return solve(target, threads / 2);
+            }) : std::future<Coefficients>{};
+            auto H = solve(shifted_target, threads - threads / 2);
+            auto W = pending.valid() ? pending.get() : solve(target, 1);
+            context.normalize(W, threads);
+            reduce_quotient_in_place(W, H, threads);
+            return {std::move(H), std::move(W)};
+        }
+
+        using Index = matrix_index_t<Matrix>;
+        using DT = Degree_traits<typename Matrix::degree_type>;
+        auto pairs = hom_space_optimised_impl<true>(source, shifted_target,
+                                                    vec<Index>{}, vec<Index>{}, info, threads);
+        const auto q_rows = context.coefficient_rows();
+        const std::ptrdiff_t relation_rows = target.get_num_cols();
+        if (relation_rows && source.get_num_cols() >
+                (std::numeric_limits<std::ptrdiff_t>::max() - q_rows) / relation_rows)
+            throw std::overflow_error("Flattened presentation-pair coordinates exceed ptrdiff_t");
+        const auto pair_rows = q_rows + std::ptrdiff_t(source.get_num_cols()) * relation_rows;
+        auto late_q = [&](Index c, Index r) {
+            return !DT::smaller_equal(target.row_degrees[r], source.row_degrees[c]);
+        };
+        auto late_p = [&](Index c, Index r) {
+            return !DT::smaller_equal(target.col_degrees[r], source.col_degrees[c]);
+        };
+
+        Coefficients late(0, pair_rows), values(0, q_rows);
+        vec<vec<std::ptrdiff_t>> obstructions(pairs.basis.get_num_cols()), payloads(pairs.basis.get_num_cols());
+        parallel_for(obstructions.size(), threads, [&](std::size_t j) {
+            const auto& solution = pairs.basis.column(j);
+            vec<std::ptrdiff_t> obstruction, q;
+            for (Index variable : solution) {
+                const auto [c, r] = pairs.positions[variable];
+                if (variable < pairs.q_variables) {
+                    const auto entry = std::ptrdiff_t(c) * context.rows() + r;
+                    q.push_back(entry);
+                    if (late_q(c, r)) obstruction.push_back(entry);
+                } else if (late_p(c, r)) {
+                    obstruction.push_back(q_rows + std::ptrdiff_t(c) * relation_rows + r);
+                }
+            }
+            std::sort(obstruction.begin(), obstruction.end());
+            std::sort(q.begin(), q.end());
+            obstructions[j] = std::move(obstruction);
+            payloads[j] = context.normal(q);
+        });
+        late.assign_data(std::move(obstructions));
+        values.assign_data(std::move(payloads));
+        values.compute_num_cols();
+        auto H = values;
+        H.column_reduction_triangular(true);
+        if (!H.get_num_cols()) return {std::move(H), Coefficients(0, q_rows)};
+
+        // For each elementary H:F_0(source)->F_1(shifted_target), append only
+        // the late coordinates of (N H, H M). Its actual Hom-class payload is
+        // zero. Pure-P syzygies are already included in the retained solve.
+        vec<vec<vec<std::ptrdiff_t>>> corrections(source.get_num_rows());
+        parallel_for(corrections.size(), threads, [&](std::size_t c) {
+            for (Index r = 0; r < shifted_target.get_num_cols(); ++r) {
+                if (!DT::smaller_equal(shifted_target.col_degrees[r], source.row_degrees[c])) continue;
+                vec<std::ptrdiff_t> obstruction;
+                for (Index row : shifted_target.column(r))
+                    if (late_q(c, row))
+                        obstruction.push_back(std::ptrdiff_t(c) * context.rows() + row);
+                for (Index column : source._rows[c])
+                    if (late_p(column, r))
+                        obstruction.push_back(q_rows + std::ptrdiff_t(column) * relation_rows + r);
+                if (obstruction.empty()) continue;
+                std::sort(obstruction.begin(), obstruction.end());
+                corrections[c].push_back(std::move(obstruction));
+            }
+        });
+        for (auto& columns : corrections) for (auto& obstruction : columns) {
+            late.append_col(std::move(obstruction));
+            values.append_col(vec<std::ptrdiff_t>{});
+        }
+        late.compute_num_cols();
+        values.compute_num_cols();
+        if (info)
+            std::cout << "Shift lifting: " << pairs.basis.get_num_cols() << " presentation pairs, "
+                      << late.get_num_cols() - pairs.basis.get_num_cols() << " zero-map corrections" << std::endl;
+        vec<std::ptrdiff_t> unshiftable;
+        late.column_reduction_triangular_with_memory(values, unshiftable);
+        auto W = values.restricted_domain_copy(unshiftable);
+        reduce_quotient_in_place(W, H, threads);
+        return {std::move(H), std::move(W)};
+    }
 }
 
 template<class Matrix>
@@ -1359,10 +1387,10 @@ auto hom_space_no_opt_impl(
 template <typename D, typename index, typename DERIVED, typename Storage>
 std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_optimised(const GradedSparseMatrix<D, index, DERIVED, Storage>& A, const GradedSparseMatrix<D, index, DERIVED, Storage>& B,
     const vec<index>& row_indices_A, const vec<index>& row_indices_B,
-    const bool info) {
+    const bool info, int threads) {
     return hom_space_optimised_impl(static_cast<const DERIVED&>(A),
                                             static_cast<const DERIVED&>(B),
-                                            row_indices_A, row_indices_B, info);
+                                            row_indices_A, row_indices_B, info, threads);
 }
 
 template <typename D, typename index, typename DERIVED, typename Storage>
@@ -1386,28 +1414,29 @@ std::pair< SparseMatrix<index>, vec<std::pair<index,index>> > hom_space_no_opt(
  */
 template<class Matrix>
 std::vector<Matrix> hom_space_basis(const Matrix& source, const Matrix& target,
-                                  HomAlgorithm algorithm, bool info = false) {
+                                  HomAlgorithm algorithm, bool info = false, int threads = 1) {
     using Index = matrix_index_t<Matrix>;
     if constexpr (matrix_grid_backed_v<Matrix>) {
         auto coordinate_source = source.to_coordinates();
         const auto coordinate_target = target.to_coordinates();
         coordinate_source.compute_rows_forward();
-        auto lifts = hom_space_basis(coordinate_source, coordinate_target, algorithm, info);
+        auto lifts = hom_space_basis(coordinate_source, coordinate_target, algorithm, info, threads);
         std::vector<Matrix> result;
         result.reserve(lifts.size());
         for (const auto& lift : lifts) result.emplace_back(lift);
         return result;
     } else {
         if (algorithm == HomAlgorithm::hom_exactness)
-            return hom_space_basis_new(source, target, true, info, true, 0);
+            return hom_space_basis_new(source, target, true, info, true, 0,
+                                       static_cast<Hom_space_temp<Index>*>(nullptr), threads);
         Hom_space_temp<Index> hom;
         switch (algorithm) {
         case HomAlgorithm::optimised:
-            hom = hom_space_optimised(source, target, vec<Index>{}, vec<Index>{}, info);
+            hom = hom_space_optimised(source, target, vec<Index>{}, vec<Index>{}, info, threads);
             break;
         case HomAlgorithm::full_restriction:
             if constexpr (has_matrix_graded_kernel<Matrix>::value)
-                hom = hom_space_full_restriction(source, target, vec<Index>{}, vec<Index>{}, info);
+                hom = hom_space_full_restriction(source, target, vec<Index>{}, vec<Index>{}, info, threads);
             else
                 throw std::logic_error("Full-restriction Hom requires a graded kernel");
             hom.first.column_reduction_triangular(true);
@@ -1429,68 +1458,6 @@ std::vector<Matrix> hom_space_basis(const Matrix& source, const Matrix& target,
         }
         return result;
     }
-}
-
-/** Compact basis of eta Hom(coker(source), coker(target)).
- * Trusted input: shifted_target is target shifted by a nonnegative amount,
- * with the same generator/relation coefficients and order (eta is the identity
- * on free coordinates). The source row cache must be computed.
- *
- * Use the sharp restriction systems of Section 3.2 / Algorithm A-1/2 of
- * poset_hom.pdf at the ORIGINAL target grades. If L(Q,P)=Q source-target P
- * and T normalizes Q modulo shifted_target at each source generator grade,
- * the required image is T(ker L). Carry T through column elimination on L;
- * its columns over the zero columns of L span exactly this image. This avoids
- * constructing either a full kernel basis or a basis of the unshifted Hom.
- * In particular, do not discard original Q variables whose T-image is zero:
- * they may be needed to satisfy the original relation equations.
- *
- * The returned pair has the same encoding as hom_space_optimised: each matrix
- * column is a map, with entries indexing (source generator, target generator)
- * pairs. Representatives are normalized modulo the shifted target relations.
- */
-template<class Matrix>
-Hom_space_temp<matrix_index_t<Matrix>> hom_space_shift_image(
-    const Matrix& source, const Matrix& target, const Matrix& shifted_target,
-    bool info = false) {
-    using Index = matrix_index_t<Matrix>;
-    GRLINA_DEBUG_CHECK(if (target.get_num_rows() != shifted_target.get_num_rows() ||
-                          target.get_num_cols() != shifted_target.get_num_cols())
-        throw std::invalid_argument("Shift image requires the same target presentation bases"));
-    if constexpr (matrix_grid_backed_v<Matrix>) {
-        auto coordinate_source = source.to_coordinates();
-        const auto coordinate_target = target.to_coordinates();
-        const auto coordinate_shift = shifted_target.to_coordinates();
-        coordinate_source.compute_rows_forward();
-        return hom_space_shift_image(coordinate_source, coordinate_target, coordinate_shift, info);
-    } else {
-        return hom_space_optimised_impl(source, target, vec<Index>{}, vec<Index>{}, info,
-                                        &shifted_target);
-    }
-}
-
-/** Generator-lift representatives of hom_space_shift_image.
- * For eta^d End_0(X), pass (X, X, X_d), where X_d = X; X_d.shift(d).
- * Only independent, nonzero shifted maps are materialized.
- */
-template<class Matrix>
-std::vector<Matrix> hom_space_shift_image_basis(
-    const Matrix& source, const Matrix& target, const Matrix& shifted_target,
-    bool info = false) {
-    using Index = matrix_index_t<Matrix>;
-    const auto [basis, positions] = hom_space_shift_image(source, target, shifted_target, info);
-    std::vector<Matrix> result;
-    result.reserve(basis.get_num_cols());
-    for (Index j = 0; j < basis.get_num_cols(); ++j) {
-        auto map = empty_matrix_like(shifted_target, source.get_num_rows(), target.get_num_rows());
-        set_geometric_degrees(map, geometric_row_degrees(source), geometric_row_degrees(shifted_target));
-        for (Index entry : basis.column(j)) {
-            const auto [column, row] = positions[entry];
-            map.append_entry(column, row);
-        }
-        result.push_back(std::move(map));
-    }
-    return result;
 }
 
 } // namespace graded_linalg

@@ -471,17 +471,27 @@ class MatrixUtil{
     *
     */
     void column_reduction() {
-        for (index j = 0; j < this->num_cols; ++j) {
-            index pivotRow = col_last(j);
-            if (pivotRow != -1) {
-                pivots[pivotRow] = j;
-                for (index otherCol = 0; otherCol < num_cols; ++otherCol) {
-                    if (j != otherCol && is_nonzero_entry(otherCol, pivotRow)) {
-                        col_op(j, otherCol);
-                    }
+        // Triangular reduction assigns each column the same pivot row as Gauss-Jordan
+        // elimination in column order, and the reduced echelon form is unique given
+        // those pivots. Back-substitution in increasing pivot order therefore yields
+        // the same matrix without testing every column against every pivot.
+        auto previous = std::move(pivots);
+        column_reduction_triangular();
+        vec<std::pair<index, index>> order(pivots.begin(), pivots.end());
+        std::sort(order.begin(), order.end());
+        vec<index> sources;
+        for (const auto& [pivot_row, j] : order) {
+            sources.clear();
+            for (index row : column(j))
+                if (row != pivot_row) {
+                    auto it = pivots.find(row);
+                    if (it != pivots.end()) sources.push_back(it->second);
                 }
-            }
+            // Earlier pivot columns are already reduced, so they meet no other pivot row.
+            for (index source : sources) col_op(source, j);
         }
+        // Like the elimination it replaces, keep pivots recorded before this call.
+        for (const auto& [row, column_index] : previous) pivots.emplace(row, column_index);
     }
 
 

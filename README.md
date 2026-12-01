@@ -1,5 +1,9 @@
 # Persistence-Algebra
 
+Seeded random graded presentations in arbitrary parameter dimension are available
+through [`random_module` and the C++ API](docs/random-presentations.md), with
+Bernoulli and fixed-column-weight binary matrix models followed by degree masking.
+
 Current version: **2.0.0**
 
 The compatibility-preserving persistence-module API is documented in

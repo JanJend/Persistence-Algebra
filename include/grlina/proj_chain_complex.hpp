@@ -353,8 +353,6 @@ public:
         const bool firep = trim(line) == "firep";
         if (firep) {
             // FIREP carries axis labels; the matrix type supplies the degree domain.
-            next_scc_line(input, line);
-            next_scc_line(input, line);
             file_poset = std::string(Degree_traits<serialized_degree_type>::poset_id);
         } else if (trim(line) == "scc2020") {
             next_scc_line(input, file_poset);
@@ -369,10 +367,16 @@ public:
 
         next_scc_line(input, line);
         if (firep) {
-            // Three-coordinate FIREP may include a third axis label.
-            std::istringstream probe(line);
-            index_type first_rank;
-            if (!(probe >> first_rank)) next_scc_line(input, line);
+            // Axis labels may have any dimension; historical files use two.
+            const auto max_labels = std::max<std::size_t>(2, std::stoul(expected_poset));
+            std::size_t labels = 0;
+            for (;;) {
+                std::istringstream probe(line);
+                index_type first_rank, second_rank;
+                if (probe >> first_rank >> second_rank) break;
+                if (++labels > max_labels) throw std::runtime_error("Invalid FIREP chain dimensions");
+                next_scc_line(input, line);
+            }
         }
         std::istringstream dimensions_stream(line);
         std::vector<index_type> ranks;

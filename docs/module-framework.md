@@ -420,6 +420,32 @@ Stable-Decomposition's reusable helpers are exposed in
   with identity lifts on all stored projective groups. `f.shifted(amount)`
   translates both endpoint modules and every stored lift.
 - `f.image(S)` computes the image of a submodule of its domain.
+- Hom image-basis selection in `grlina/hom_interface.hpp` acts on a supplied
+  family of maps `X -> Y`. For `alpha: A -> X` and `beta: Y -> B`, pullback
+  `alpha* = Hom(alpha,-)` sends `f` to `f alpha`; pushforward
+  `beta_* = Hom(-,beta)` sends it to `beta f`. These natural transformations
+  commute. Their image is taken on the F2 span of the supplied family; the
+  family need not be independent or span the whole Hom space.
+  ```cpp
+  auto pulled = hom_pullback_image_basis_indices(maps, alpha);
+  auto pushed = hom_pushforward_image_basis_indices(maps, beta);
+  auto both = hom_image_basis_indices(maps, &alpha, &beta);
+  auto unchanged = hom_image_basis_indices(maps); // identity in both arguments
+  ```
+  Each result contains original indices, in order, whose composed maps form an
+  image basis; the original family is unchanged. The one-sided functions wrap
+  the combined operation. Only generator lifts are composed, then normalized
+  modulo the final target's relations, with one independence solve. Maps can
+  be supplied lazily via `size()`, `empty()`, and `operator[]`; temporary work
+  is bounded to 32 maps/coefficient vectors plus independent sparse pivots.
+  Optional `threads` and an atomic thread-budget pointer control batching.
+  The generator-lift overload
+  `hom_image_basis_indices<Matrix>(maps, target_relations, pullback_lift,
+  pushforward_lift, threads, thread_budget)` accepts optional matrix pointers
+  (null means identity). Append submodule generators to `target_relations`
+  to push forward into a quotient without constructing a quotient module or
+  map. All lifts must use compatible generator coordinates/grades;
+  normalization uses physical degrees even on independent coordinate grids.
 - Matrix-level adapters cover zero/whole/sum/reduction, canonical shift lifts,
   and equality in a presented parent. They preserve
   ambient row coordinates; containment needs no sorting.
@@ -433,21 +459,47 @@ Stable-Decomposition's reusable helpers are exposed in
   `c * target.get_num_rows() + r`. Grades remain in the shared source/target.
   `hom_space_basis_ungraded` instead returns a vector of ordinary sparse
   matrices without grades, for callers needing the traditional matrix shape.
-- `hom_space_shift_image_coefficients(source, target, shifted_target)` computes
-  the canonical-shift image directly. `End_d_0_coefficients(eta, E)` reuses a
-  supplied coefficient basis of End_0 and returns `{quotient, subspace}` for
-  Q and the reduced eta E; E remains unchanged. The overload without E uses the
-  direct shift-image kernel. `reduce_quotient_in_place(W, H)` operates on owned
-  coefficient families already normalized in the same target, retaining W and
+- `End_d_0_coefficients(eta, E)` reuses a supplied coefficient basis of End_0
+  and returns `{quotient, subspace}` for
+  Q and the reduced eta E; E remains unchanged. The overload without E computes
+  the shifted Hom space once with A-1/2, retains its full presentation pairs,
+  and eliminates combinations that can be unshifted. Zero-map corrections and
+  pure-P syzygies participate in this lifting test. Algorithms A/B compute End_0
+  separately. `hom_shift_quotient_coefficients(source, target, shifted_target)`
+  exposes the general quotient by the canonical-shift image, returning
+  `{quotient, image}` in common sparse coefficient coordinates.
+  `reduce_quotient_in_place(W, H)` operates on owned coefficient families
+  already normalized in the same target, retaining W and
   replacing H with Q. It neither concatenates nor copies the map families.
+- The algorithm-selecting `module_hom_space_basis`, `module_endomorphism_basis`
+  and all `End_d_0` overloads accept a final `threads` argument (default 1),
+  forwarding the worker budget to the Hom and quotient computations. For example,
+  `End_d_0(X, shift, false, HomAlgorithm::optimised, workers)` computes Q with
+  the same limit as `module_endomorphism_basis(X, HomAlgorithm::optimised, false, workers)`.
+  Detect logical CPU cores with `std::max(1u, std::thread::hardware_concurrency())`;
+  the pruning CLI does this automatically and allows an explicit `--threads N`.
 - Coefficient output defaults to `DefaultSparseStorage<std::ptrdiff_t>`, following
   `GRLINA_USE_COMPACT_COLUMNS`. Select `CompactStorage<std::ptrdiff_t>` or
   `vec<vec<std::ptrdiff_t>>` explicitly as the coefficient-producing function's
   first template argument. Sparse coefficient columns avoid allocating empty
   source-column slots, even when the ambient flattened row count is large.
 - `budgeted_composition_generators(Q, E, W, source, target, options)` accepts these
-  coefficient matrices and returns coefficient families. Both sides share one
-  prepared coordinate solver. Stable-Decomposition uses this path and converts
+  coefficient matrices and returns coefficient families. Nilpotent reduction
+  first certifies single-row/column basis maps by elementary lowering
+  factorizations, then samples lowering products. Known-factor certificates
+  insert unit quotient coordinates directly. Both factors must be graded
+  module maps; a newly constructed intermediate map must also belong to the
+  supplied invariant Hom subspace. Relation checks are cached.
+  If direct certificates fill the nilpotent allowance, small ordinary trials
+  are skipped. Complement-orbit still runs, extending the same certificate.
+  Both sides share one coordinate solver, prepared only when a product or
+  new-factor membership test needs it. Ordinary defaults are 8,192 candidate
+  visits per side, a 4,096-unit allowance shared by certificates and sampled
+  lowering products, and an 8,192-unit total including small-trial products.
+  Up to 128 candidate visits follow the known-factor pass. The returned family
+  generates as a module and need not be a vector-space basis. See the sibling
+  checkout's [exact algorithm](../../Stable-Decomposition/explanations/benchmark_optimizations.tex).
+  Stable-Decomposition uses this path and converts
   only the selected families with `homomorphisms_from_coefficients`; it does
   not reconstruct W after computing Q. The Homomorphism-based APIs remain
   available as adapters.

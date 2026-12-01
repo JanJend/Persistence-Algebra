@@ -38,12 +38,47 @@ template<class Storage, class Matrix>
 void check_hom_coefficients(const Matrix& source, const Matrix& target,
                             HomAlgorithm algorithm, const std::vector<Matrix>& expected) {
     auto coefficients = hom_space_coefficients<Storage>(source, target, algorithm);
+    for (int threads : {2, 3, 4}) {
+        const auto threaded = hom_space_coefficients<Storage>(source, target, algorithm, false, threads);
+        assert(threaded.data == coefficients.data);
+    }
     auto actual = graded_maps_from_coefficients(coefficients, source, target);
     assert(actual.size() == expected.size());
     for (const auto& map : actual) assert(is_homomorphism(source, target, map));
     auto reference = expected;
     reduce_matrix_family_modulo(reference, actual, target);
     assert(actual.empty());
+}
+
+template<class Storage, class Matrix>
+void check_shift_quotient_coefficients(const Matrix& source, const Matrix& target,
+                                       const typename Matrix::degree_type& shift) {
+    auto shifted = target;
+    shifted.shift(shift);
+    auto expected_image = hom_space_basis_new(source, target, true, false, true, 0);
+    auto expected_quotient = hom_space_basis_new(source, shifted, true, false, true, 0);
+    const auto dimension = expected_quotient.size();
+    for (auto& map : expected_image)
+        set_geometric_degrees(map, geometric_row_degrees(source), geometric_row_degrees(shifted));
+    reduce_matrix_family_modulo(expected_image, expected_quotient, shifted);
+    auto [quotient, image] = hom_shift_quotient_coefficients<Storage>(source, target, shifted);
+    for (int threads : {2, 3, 4}) {
+        const auto threaded = hom_shift_quotient_coefficients<Storage>(source, target, shifted,
+            HomAlgorithm::optimised, false, threads);
+        assert(threaded.first.data == quotient.data && threaded.second.data == image.data);
+    }
+    assert(std::size_t(quotient.get_num_cols()) == expected_quotient.size());
+    assert(std::size_t(quotient.get_num_cols() + image.get_num_cols()) == dimension);
+    auto actual_image = graded_maps_from_coefficients(image, source, shifted);
+    auto actual_quotient = graded_maps_from_coefficients(quotient, source, shifted);
+    for (const auto& map : actual_image) assert(is_homomorphism(source, shifted, map));
+    for (const auto& map : actual_quotient) assert(is_homomorphism(source, shifted, map));
+    auto reference_image = expected_image;
+    reduce_matrix_family_modulo(reference_image, actual_image, shifted);
+    assert(actual_image.empty());
+    expected_quotient.insert(expected_quotient.end(), expected_image.begin(), expected_image.end());
+    reduce_matrix_family_modulo(expected_quotient, actual_quotient, shifted);
+    assert(actual_quotient.empty());
 }
 
 template<class Storage, class Matrix>
@@ -62,6 +97,9 @@ void check_quotient_coefficients(const Matrix& source, const typename Matrix::de
         for (bool supplied : {false, true}) {
             auto result = supplied ? End_d_0_coefficients(eta, E, algorithm)
                                    : End_d_0_coefficients<Storage>(eta, algorithm);
+            const auto threaded = supplied ? End_d_0_coefficients(eta, E, algorithm, 3)
+                                          : End_d_0_coefficients<Storage>(eta, algorithm, 3);
+            assert(threaded.quotient.data == result.quotient.data && threaded.subspace.data == result.subspace.data);
             assert(std::size_t(result.quotient.get_num_cols()) == reference_H.size());
             assert(result.quotient.get_num_cols() + result.subspace.get_num_cols() == shifted_dimension);
             auto actual = graded_maps_from_coefficients(result.quotient, source, eta.target()->presentation());
@@ -122,31 +160,22 @@ void compare_hom_algorithms() {
             reduce_matrix_family_modulo(reference, actual, target);
             assert(actual.empty());
         }
-        // Compare direct image elimination against the independent full-Hom
-        // computation, followed by transport and reduction in the shifted target.
+        // Compare the quotient with the independent full-Hom computation.
         for (Degree shift : {Degree{0,0}, Degree{0.5,1}, Degree{4,4}}) {
             check_quotient_coefficients<CompactStorage<std::ptrdiff_t>>(source, shift);
             check_quotient_coefficients<vec<vec<std::ptrdiff_t>>>(source, shift);
-            auto shifted_target = target;
-            shifted_target.shift(shift);
-            auto transported = expected;
-            for (auto& map : transported)
-                set_geometric_degrees(map, geometric_row_degrees(source), geometric_row_degrees(shifted_target));
-            std::vector<Matrix> empty;
-            reduce_matrix_family_modulo(empty, transported, shifted_target);
-            auto image = hom_space_shift_image_basis(source, target, shifted_target);
-            assert(image.size() == transported.size());
-            for (const auto& map : image) {
-                assert(map.is_graded_matrix());
-                assert(is_homomorphism(source, shifted_target, map));
-            }
-            reduce_matrix_family_modulo(transported, image, shifted_target);
-            assert(image.empty());
+            check_shift_quotient_coefficients<CompactStorage<std::ptrdiff_t>>(source, target, shift);
+            check_shift_quotient_coefficients<vec<vec<std::ptrdiff_t>>>(source, target, shift);
         }
+        const auto larger_target = presentation(5, 7);
+        auto larger_source = presentation(6, 8);
+        larger_source.compute_rows_forward();
+        check_shift_quotient_coefficients<CompactStorage<std::ptrdiff_t>>(
+            larger_source, larger_target, Degree{1,1});
     }
 }
 
-void shift_image_obstructions() {
+void unshift_lifting_obstructions() {
     // X = [0,3) + [1,2). The shifted second-to-first map uses an
     // already-born target generator, but does not lift to an endomorphism.
     Mat X(2, 2, {{0}, {1}}, {{3,0}, {2,0}}, {{0,0}, {1,0}});
@@ -157,7 +186,6 @@ void shift_image_obstructions() {
     assert(is_homomorphism(X, shifted, bad));
     set_geometric_degrees(bad, X.row_degrees, X.row_degrees);
     assert(!is_homomorphism(X, X, bad));
-    assert(hom_space_shift_image_basis(X, X, shifted).size() == 1);
     for (auto algorithm : {HomAlgorithm::optimised, HomAlgorithm::full_restriction, HomAlgorithm::hom_exactness})
         assert(End_d_0(X, {1,0}, false, algorithm).size() == 2);
 
@@ -168,19 +196,78 @@ void shift_image_obstructions() {
     Mat target(1, 2, {{0,1}}, {{2,2}}, {{1,0}, {0,1}});
     shifted = target;
     shifted.shift({2,2});
-    auto image = hom_space_shift_image_basis(source, target, shifted);
-    assert(image.size() == 1 && image[0].get_col(0) == vec<int>{0});
+    Mat early(1, 2, {{1}}, source.row_degrees, target.row_degrees);
+    assert(is_homomorphism(source, target, early));
+    set_geometric_degrees(early, source.row_degrees, shifted.row_degrees);
+    std::vector<Mat> empty, normalized{early};
+    reduce_matrix_family_modulo(empty, normalized, shifted);
+    assert(normalized.size() == 1 && normalized[0].get_col(0) == vec<int>{0});
+    set_geometric_degrees(normalized[0], source.row_degrees, target.row_degrees);
+    assert(!normalized[0].is_graded_matrix());
 
-    // A Q variable killed by eta is still needed to satisfy the ORIGINAL
-    // relation q0 + q1 = 0. It must remain in the system with zero payload.
+    // An early-supported shifted representative can fail to unshift even
+    // though its Hom class is the shift of a valid ordinary map. Retaining
+    // its P witness does not restore the discarded, zero-inducing Q correction.
     source = Mat(1, 2, {{0,1}}, {{2,0}}, {{0,0}, {1,0}});
     source.compute_rows_forward();
     target = Mat(1, 1, {{0}}, {{3,0}}, {{0,0}});
     shifted = target;
     shifted.shift({2,0});
-    image = hom_space_shift_image_basis(source, target, shifted);
-    assert(image.size() == 1);
-    assert(image[0].get_col(0) == vec<int>{0} && image[0].get_col(1).empty());
+    early = Mat(2, 1, {{0}, {0}}, source.row_degrees, target.row_degrees);
+    Mat canonical(2, 1, {{0}, {}}, source.row_degrees, target.row_degrees);
+    assert(is_homomorphism(source, target, early));
+    assert(canonical.is_graded_matrix());
+    assert(!is_homomorphism(source, target, canonical));
+    set_geometric_degrees(early, source.row_degrees, shifted.row_degrees);
+    set_geometric_degrees(canonical, source.row_degrees, shifted.row_degrees);
+    const auto witness = lift_to_relations(source, shifted, canonical);
+    assert(witness.has_value());
+    assert(witness->get_col(0) == vec<int>{0});
+    auto unshifted_witness = *witness;
+    set_geometric_degrees(unshifted_witness, source.col_degrees, target.col_degrees);
+    assert(!unshifted_witness.is_graded_matrix());
+    normalized = {early};
+    reduce_matrix_family_modulo(empty, normalized, shifted);
+    assert(normalized.size() == 1 && normalized[0].data == canonical.data);
+
+    // The zero-inducing pair (N H, H M) restores the ordinary representative.
+    Mat homotopy(2, 1, {{}, {0}}, source.row_degrees, shifted.col_degrees);
+    Mat corrected = canonical;
+    corrected.assign_data((canonical + shifted * homotopy).data);
+    auto corrected_witness = *witness + homotopy * source;
+    assert(corrected.data == early.data);
+    assert(corrected_witness.get_col(0).empty());
+    set_geometric_degrees(corrected, source.row_degrees, target.row_degrees);
+    assert(is_homomorphism(source, target, corrected));
+
+    check_shift_quotient_coefficients<CompactStorage<std::ptrdiff_t>>(source, target, {2,0});
+    auto [quotient, image] = hom_shift_quotient_coefficients(source, target, shifted);
+    assert(quotient.get_num_cols() == 0 && image.get_num_cols() == 1);
+
+    // Neither individual shifted basis map unshifts, but their sum does.
+    source = Mat(1, 2, {{0,1}}, {{2,0}}, {{0,0}, {0,0}});
+    source.compute_rows_forward();
+    check_shift_quotient_coefficients<CompactStorage<std::ptrdiff_t>>(source, target, {2,0});
+    std::tie(quotient, image) = hom_shift_quotient_coefficients(source, target, shifted);
+    assert(quotient.get_num_cols() == 1 && image.get_num_cols() == 1);
+    assert(image.get_col(0) == vec<std::ptrdiff_t>({0,1}));
+
+    // The first shifted P witness uses the late redundant target relation.
+    // A pure-P syzygy changes it to the early relation, preserving the map.
+    source = Mat(1, 1, {{0}}, {{4,0}}, {{0,0}});
+    source.compute_rows_forward();
+    target = Mat(2, 1, {{0}, {0}}, {{5,0}, {3,0}}, {{0,0}});
+    shifted = target;
+    shifted.shift({2,0});
+    check_shift_quotient_coefficients<CompactStorage<std::ptrdiff_t>>(source, target, {2,0});
+    std::tie(quotient, image) = hom_shift_quotient_coefficients(source, target, shifted);
+    assert(quotient.get_num_cols() == 0 && image.get_num_cols() == 1);
+
+    // The only early target generator normalizes to a late chosen generator.
+    source = Mat(0, 1, {}, {}, {{0,1}});
+    source.compute_rows_forward();
+    target = Mat(1, 2, {{0,1}}, {{2,2}}, {{1,0}, {0,1}});
+    check_shift_quotient_coefficients<CompactStorage<std::ptrdiff_t>>(source, target, {2,2});
 }
 
 template<class Storage>
@@ -199,13 +286,73 @@ void coefficient_quotient_in_place() {
     try { reduce_quotient_in_place(H, H); }
     catch (const std::invalid_argument&) { rejected = true; }
     assert(rejected);
+    // Multiple W and H pivots, including dependent and empty columns. Parallel
+    // reduction must retain the exact ordered representatives and input storage.
+    std::mt19937 random(20261127);
+    for (int example = 0; example < 32; ++example) {
+        SparseMatrix<std::ptrdiff_t, Storage> denominator(0, 12), family(0, 12);
+        for (int j = 0; j < 32; ++j) {
+            vec<std::ptrdiff_t> column;
+            for (int row = 0; row < 12; ++row) if (random() % 3 == 0) column.push_back(row);
+            (j < 4 ? denominator : family).append_col(column);
+        }
+        denominator.compute_num_cols(); family.compute_num_cols();
+        auto expected_W = denominator, expected_H = family;
+        reduce_quotient_in_place(expected_W, expected_H);
+        for (int threads : {2, 3, 5}) {
+            auto W = denominator, H = family;
+            const auto* storage = H.data.data();
+            reduce_quotient_in_place(W, H, threads);
+            assert(W.data == expected_W.data && H.data == expected_H.data);
+            assert(H.data.data() == storage);
+        }
+    }
+}
+
+void parallel_end_quotient_interfaces() {
+    // A nonzero Q with relations exercises both independent Hom solves and
+    // A-1/2's direct quotient through every public End_d_0 overload.
+    Mat X(2, 2, {{0}, {1}}, {{3,0}, {2,0}}, {{0,0}, {1,0}});
+    auto mutable_parent = std::make_shared<Module<Mat>>(X);
+    std::shared_ptr<const Module<Mat>> parent = mutable_parent;
+    const r2degree shift{1,0};
+    const auto eta = Homomorphism<Mat>::canonical_shift(parent, shift);
+    auto compare = [](const auto& expected, const auto& actual) {
+        assert(expected.size() == actual.size());
+        for (std::size_t j = 0; j < expected.size(); ++j) {
+            assert(expected[j].generator_lift().data == actual[j].generator_lift().data);
+            assert(geometric_col_degrees(expected[j].generator_lift()) ==
+                   geometric_col_degrees(actual[j].generator_lift()));
+            assert(geometric_row_degrees(expected[j].generator_lift()) ==
+                   geometric_row_degrees(actual[j].generator_lift()));
+        }
+    };
+    for (auto algorithm : {HomAlgorithm::optimised, HomAlgorithm::full_restriction, HomAlgorithm::hom_exactness}) {
+        const auto end = module_endomorphism_basis(parent, algorithm);
+        const auto matrix_q = End_d_0(X, shift, false, algorithm);
+        const auto module_q = End_d_0(parent, shift, false, algorithm);
+        const auto eta_q = End_d_0(eta, false, algorithm);
+        const auto supplied_q = End_d_0(eta, end, false, algorithm);
+        assert(matrix_q.size() == 2);
+        for (int threads : {2, 3, 5}) {
+            compare(end, module_endomorphism_basis(parent, algorithm, false, threads));
+            const auto threaded = End_d_0(X, shift, false, algorithm, threads);
+            assert(threaded.size() == matrix_q.size());
+            for (std::size_t j = 0; j < threaded.size(); ++j) assert(threaded[j].data == matrix_q[j].data);
+            compare(module_q, End_d_0(parent, shift, false, algorithm, threads));
+            compare(module_q, End_d_0(mutable_parent, shift, false, algorithm, threads));
+            compare(eta_q, End_d_0(eta, false, algorithm, threads));
+            compare(supplied_q, End_d_0(eta, end, false, algorithm, threads));
+        }
+    }
 }
 
 int main() {
+    parallel_end_quotient_interfaces();
     coefficient_quotient_in_place<CompactStorage<std::ptrdiff_t>>();
     coefficient_quotient_in_place<vec<vec<std::ptrdiff_t>>>();
     hom_space_test();
-    shift_image_obstructions();
+    unshift_lifting_obstructions();
     compare_hom_algorithms<Mat>();
     compare_hom_algorithms<R2GradedSparseMatrix<int, CompactStorage<int>>>();
     compare_hom_algorithms<GridGradedSparseMatrix<double, 2, int>>();

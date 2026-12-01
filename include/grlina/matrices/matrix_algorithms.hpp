@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <limits>
 #include <unordered_map>
 #include <cstddef>
@@ -204,9 +205,9 @@ class MapCoefficientContext {
     std::ptrdiff_t rows_;
 
 public:
-    MapCoefficientContext(const Matrix& source, const Matrix& target)
+    MapCoefficientContext(const Matrix& source, const Matrix& target, int threads = 1)
         : degrees_(geometric_row_degrees(source)),
-          relations_(prepare_target_relation_reducers(target, degrees_)),
+          relations_(prepare_target_relation_reducers(target, degrees_, threads)),
           rows_(target.get_num_rows()) {
         if (rows_ && degrees_.size() > std::size_t(std::numeric_limits<std::ptrdiff_t>::max() / rows_))
             throw std::overflow_error("Flattened map coordinates exceed ptrdiff_t");
@@ -243,10 +244,17 @@ public:
     }
 
     template<class Storage>
-    void normalize(SparseMatrix<std::ptrdiff_t, Storage>& maps) const {
+    void normalize(SparseMatrix<std::ptrdiff_t, Storage>& maps, int threads = 1) const {
         if (maps.get_num_rows() != coefficient_rows())
             throw std::invalid_argument("Map family has incompatible presentation coordinates");
-        for (std::ptrdiff_t j = 0; j < maps.get_num_cols(); ++j) maps.set_col(j, normal(maps.column(j)));
+        if (threads == 1) {
+            for (std::ptrdiff_t j = 0; j < maps.get_num_cols(); ++j) maps.set_col(j, normal(maps.column(j)));
+        } else {
+            vec<vec<std::ptrdiff_t>> columns(maps.get_num_cols());
+            parallel_for(columns.size(), threads, [&](std::size_t j) { columns[j] = normal(maps.column(j)); });
+            // Matrix setters also change shared metadata, so publish after joining.
+            maps.assign_data(std::move(columns));
+        }
         maps.pivots.clear();
         maps.rows_computed = false;
         maps._rows.clear();
@@ -258,21 +266,38 @@ public:
  * normalized against the SAME target relations and source grades beforehand.
  */
 template<class Index, class Storage>
-void reduce_quotient_in_place(SparseMatrix<Index, Storage>& W, SparseMatrix<Index, Storage>& H) {
+void reduce_quotient_in_place(SparseMatrix<Index, Storage>& W, SparseMatrix<Index, Storage>& H,
+                              int threads = 1) {
+    if (threads < 1) throw std::invalid_argument("Thread count must be positive");
     if (&W == &H) throw std::invalid_argument("Quotient families must be distinct");
     if (W.get_num_rows() != H.get_num_rows())
         throw std::invalid_argument("Quotient families require common coefficient coordinates");
     using Column = typename Storage::value_type;
     std::unordered_map<Index, Column*> pivots;
-    for (auto* family : {&W, &H}) {
-        for (auto& column : family->data) {
+    auto reduce = [&](auto& family) {
+        for (auto& column : family.data) {
             while (!column.empty()) {
                 auto [it, inserted] = pivots.emplace(column.back(), &column);
                 if (inserted) break;
                 Column_traits<Column, Index>::add_to(*it->second, column);
             }
         }
+    };
+    reduce(W);
+    if (threads > 1 && H.get_num_cols() > 1) {
+        // W is fixed. Remove its leading pivots independently, preserving the
+        // original ordered H elimination and its exact representatives.
+        const auto& fixed_pivots = pivots;
+        parallel_for(H.get_num_cols(), threads, [&](std::size_t j) {
+            auto& column = H.data[j];
+            while (!column.empty()) {
+                const auto found = fixed_pivots.find(column.back());
+                if (found == fixed_pivots.end()) break;
+                Column_traits<Column, Index>::add_to(*found->second, column);
+            }
+        });
     }
+    reduce(H);
     // Moving columns earlier would invalidate pointers used during reduction.
     for (auto* family : {&W, &H}) {
         auto& columns = family->data;
@@ -283,6 +308,41 @@ void reduce_quotient_in_place(SparseMatrix<Index, Storage>& W, SparseMatrix<Inde
         family->_rows.clear();
     }
 }
+
+/** Sparse F2 echelon columns, optionally carrying coordinates in an input basis.
+ * Existing columns never change on insertion, which also permits rollback of
+ * a trial by erasing only its newly inserted pivots.
+ */
+struct CompositionCoefficientBasis {
+    using Vector = std::vector<std::size_t>;
+    struct Column { Vector entries, coordinates; };
+    std::map<std::size_t, Column> pivots;
+
+    Vector normal(Vector entries, Vector* coordinates = nullptr) const {
+        Vector remainder;
+        while (!entries.empty()) {
+            const auto found = pivots.find(entries.back());
+            if (found == pivots.end()) {
+                remainder.push_back(entries.back());
+                entries.pop_back();
+            } else {
+                Column_traits<Vector, std::size_t>::add_to(found->second.entries, entries);
+                if (coordinates)
+                    Column_traits<Vector, std::size_t>::add_to(found->second.coordinates, *coordinates);
+            }
+        }
+        std::reverse(remainder.begin(), remainder.end());
+        return remainder;
+    }
+
+    bool insert(Vector entries, Vector coordinates = {}) {
+        entries = normal(std::move(entries), &coordinates);
+        if (entries.empty()) return false;
+        const auto pivot = entries.back();
+        pivots.emplace(pivot, Column{std::move(entries), std::move(coordinates)});
+        return true;
+    }
+};
 
 /** One coefficient column per graded map, after identifying lifts of the same
  * map into coker(target_relations). Entry (row,column) of a lift is flattened
@@ -314,20 +374,60 @@ SparseMatrix<std::ptrdiff_t> matrix_family_coefficients_modulo_target_relations(
     return coefficients;
 }
 
-/** Indices of an independent subfamily of maps modulo target relations.
+/** Select a basis from a lazily supplied family of maps into
+ * coker(target_relations), returning original indices in input order.
+ * matrix_at(i) returns an owned generator lift with the supplied source grades
+ * and the target's generator coordinates. It must support concurrent calls.
+ * Only 32 temporary maps/coefficient vectors and independent sparse pivots are
+ * retained. An optional thread budget is reread between batches.
+ */
+template <typename Matrix, class MatrixAt>
+std::vector<std::size_t> independent_matrix_family_indices_modulo_target_relations(
+    std::size_t count, MatrixAt&& matrix_at, const Matrix& target_relations,
+    const vec<typename Matrix::degree_type>& source_degrees, int threads = 1,
+    const std::atomic<int>* thread_budget = nullptr) {
+    if (threads < 1) throw std::invalid_argument("Thread count must be positive");
+    if (!count || source_degrees.empty()) return {};
+    const auto rows = target_relations.get_num_rows();
+    if (rows && source_degrees.size() > std::size_t(std::numeric_limits<std::ptrdiff_t>::max() / rows))
+        throw std::overflow_error("Flattened map coordinates exceed ptrdiff_t");
+    const auto reducers = prepare_target_relation_reducers(target_relations, source_degrees, threads);
+    CompositionCoefficientBasis span;
+    std::vector<std::size_t> selected;
+    constexpr std::size_t batch_size = 32;
+    for (std::size_t begin = 0; begin < count; begin += batch_size) {
+        const auto size = std::min(batch_size, count - begin);
+        std::vector<CompositionCoefficientBasis::Vector> columns(size);
+        const int workers = thread_budget ? thread_budget->load(std::memory_order_relaxed) : threads;
+        parallel_for(size, workers, [&](std::size_t i) {
+            auto map = matrix_at(begin + i);
+            GRLINA_DEBUG_CHECK(if (geometric_col_degrees(map) != source_degrees ||
+                    map.get_num_rows() != rows ||
+                    geometric_row_degrees(map) != geometric_row_degrees(target_relations))
+                throw std::invalid_argument("Map families require common source grades and target coordinates"));
+            normalize_map_modulo_target_relations(map, reducers);
+            for (std::ptrdiff_t c = 0; c < map.get_num_cols(); ++c)
+                for (auto row : map.column(c))
+                    columns[i].push_back(std::size_t(c) * rows + row);
+        });
+        // Independence is sequential to preserve representatives across batches.
+        for (std::size_t i = 0; i < size; ++i)
+            if (span.insert(std::move(columns[i]))) selected.push_back(begin + i);
+    }
+    return selected;
+}
+
+/** Materialized-family adapter to the same batched basis selection.
  * Preserve input order and select original representatives, rather than
  * replacing them by linear combinations.
  */
 template <typename Matrix>
 std::vector<std::size_t> independent_matrix_family_indices_modulo_target_relations(
     std::vector<Matrix> maps, const Matrix& target_relations, int threads = 1) {
-    SparseMatrix<std::ptrdiff_t> coefficients =
-        matrix_family_coefficients_modulo_target_relations(std::move(maps), target_relations, threads);
-    coefficients.column_reduction_triangular();
-    std::vector<std::size_t> selected;
-    for (std::ptrdiff_t j = 0; j < coefficients.get_num_cols(); ++j)
-        if (!coefficients.is_zero(j)) selected.push_back(std::size_t(j));
-    return selected;
+    if (maps.empty()) return {};
+    const auto degrees = geometric_col_degrees(maps.front());
+    return independent_matrix_family_indices_modulo_target_relations(maps.size(),
+        [&](std::size_t i) { return std::move(maps[i]); }, target_relations, degrees, threads);
 }
 
 /** Reduce A and replace B with a basis of (span(A) + span(B))/span(A) over F2.

@@ -325,7 +325,7 @@ struct GradedSparseMatrix : public SparseMatrix<index, Storage> {
             if (!iss.eof()) throw std::runtime_error("Invalid SCC entry: " + line);
         }
 
-        return std::move(std::make_pair(deg, rel));
+        return {std::move(deg), std::move(rel)};
     }
 
     void parse_stream(std::istream& file_stream, bool lex_sort) {
@@ -335,9 +335,17 @@ struct GradedSparseMatrix : public SparseMatrix<index, Storage> {
         // Read the first line to determine the file type
         std::getline(file_stream, line);
         if (line.find("firep") != std::string::npos) {
-            // Skip 2 lines for FIREP
-            std::getline(file_stream, line);
-            std::getline(file_stream, line);
+            // FIREP axis labels precede the line of chain-group dimensions.
+            // Accept both the historical two labels and one label per axis.
+            const auto max_labels = std::max<std::size_t>(2, std::stoul(std::string(Degree_traits<D>::poset_id)));
+            std::size_t labels = 0;
+            while (std::getline(file_stream, line)) {
+                std::istringstream dimensions(line);
+                index columns, rows;
+                if (dimensions >> columns >> rows) break;
+                if (++labels > max_labels) throw std::runtime_error("Invalid FIREP chain dimensions");
+            }
+            if (!file_stream) throw std::runtime_error("Missing FIREP chain dimensions");
         } else if (line.find("scc2020") != std::string::npos) {
             std::getline(file_stream, line);
             std::istringstream poset_line(line);
@@ -345,6 +353,7 @@ struct GradedSparseMatrix : public SparseMatrix<index, Storage> {
             if (!(poset_line >> id) || (poset_line >> extra) ||
                 id != std::string(Degree_traits<D>::poset_id))
                 throw std::runtime_error("SCC poset identifier does not match matrix degree type");
+            std::getline(file_stream, line);
         } else {
             // Invalid file type
             std::cerr << "Error: Unsupported file format. The first line must contain firep or scc2020." << std::endl;
@@ -352,7 +361,6 @@ struct GradedSparseMatrix : public SparseMatrix<index, Storage> {
         }
 
         // Parse the first line after skipping
-        std::getline(file_stream, line);
         std::istringstream iss(line);
         index num_rel, num_gen, thirdNumber;
 
@@ -479,7 +487,7 @@ struct GradedSparseMatrix : public SparseMatrix<index, Storage> {
         result.set_num_rows(new_row);
         if(new_row == 0){
             result.set_num_cols(0);
-            return std::move(std::make_pair(result, selectedRowDegrees));
+            return {std::move(result), std::move(selectedRowDegrees)};
         }
         for(index i = 0; i < this->num_cols; i++) {
             if( Degree_traits<D>::smaller_equal(col_degrees[i], d) ) {
@@ -493,7 +501,7 @@ struct GradedSparseMatrix : public SparseMatrix<index, Storage> {
             result.transform_data(shiftIndicesMap(selectedRowDegrees));
         }
 
-        return std::move(std::make_pair(result, selectedRowDegrees));
+        return {std::move(result), std::move(selectedRowDegrees)};
     }
 
     /**

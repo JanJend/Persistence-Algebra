@@ -139,14 +139,14 @@ target_link_libraries(iso_test grlina::grlina)
 set_target_properties(iso_test PROPERTIES DEBUG_POSTFIX "_debug")
 
 
-foreach(_module_cli delete_gens_and_rels minimize_pres mpfree_clone)
+foreach(_module_cli delete_gens_and_rels minimize_pres mpfree_clone random_module)
     add_executable(${_module_cli} ${_module_cli}.cpp)
     target_link_libraries(${_module_cli} grlina::grlina)
     set_target_properties(${_module_cli} PROPERTIES DEBUG_POSTFIX "_debug")
 endforeach()
 
 install(TARGETS shift_endo cut_module hom minimize pres_to_quiver resolution snap_grid submodule_at analyse_ind thickness hilbert_image betti_image landscape_image size
-                delete_gens_and_rels minimize_pres mpfree_clone
+                delete_gens_and_rels minimize_pres mpfree_clone random_module
     RUNTIME DESTINATION bin
 )
 
@@ -154,6 +154,9 @@ endif() # GRLINA_BUILD_PROGRAMS
 
 if(GRLINA_BUILD_TESTS)
     enable_testing()
+    add_executable(random_presentation_test tests/random_presentation_test.cpp)
+    target_link_libraries(random_presentation_test PRIVATE grlina::grlina)
+    add_test(NAME random_presentation_test COMMAND random_presentation_test)
     add_executable(isomorphism_test tests/isomorphism_test.cpp)
     target_link_libraries(isomorphism_test grlina::grlina)
     add_test(NAME isomorphism_test COMMAND isomorphism_test)

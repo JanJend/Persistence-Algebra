@@ -472,7 +472,131 @@ void submodule_quotients_and_parent_minimization() {
     assert(empty_sub.is_zero());
 }
 
+template<class Matrix>
+void hom_pullback_pushforward_images() {
+    using Degree = typename Matrix::degree_type;
+    using Module = graded_linalg::Module<Matrix>;
+    using Hom = Homomorphism<Matrix>;
+    const Degree zero{0,0};
+    auto matrix = [&](array<int> columns, std::size_t rows) {
+        Matrix result(columns.size(), rows);
+        const auto count = columns.size();
+        result.assign_data(std::move(columns));
+        set_geometric_degrees(result, vec<Degree>(count, zero), vec<Degree>(rows, zero));
+        return result;
+    };
+    auto free = [&](std::size_t rank) {
+        return std::make_shared<const Module>(matrix({}, rank));
+    };
+    const auto X = free(2), Y = free(3), A = free(3), B = free(3);
+    // alpha is not injective; beta is neither injective nor surjective.
+    const Hom alpha(A, X, matrix({{0}, {0}, {}}, 2));
+    const Hom beta(Y, B, matrix({{0}, {0}, {1}}, 3));
+    const std::vector<Hom> maps{
+        Hom(X, Y, matrix({{}, {}}, 3)),
+        Hom(X, Y, matrix({{0}, {}}, 3)),
+        Hom(X, Y, matrix({{1}, {}}, 3)),
+        Hom(X, Y, matrix({{0,1}, {}}, 3)),
+        Hom(X, Y, matrix({{}, {2}}, 3)),
+        Hom(X, Y, matrix({{2}, {}}, 3)),
+        Hom(X, Y, matrix({{0}, {}}, 3))};
+    const auto before = homomorphism_coefficients(maps);
+    for (int threads : {1, 3}) {
+        assert(hom_image_basis_indices(maps, nullptr, nullptr, threads) ==
+               std::vector<std::size_t>({1,2,4,5}));
+        assert(hom_pullback_image_basis_indices(maps, alpha, threads) ==
+               std::vector<std::size_t>({1,2,5}));
+        assert(hom_pushforward_image_basis_indices(maps, beta, threads) ==
+               std::vector<std::size_t>({1,4,5}));
+        assert(hom_image_basis_indices(maps, &alpha, &beta, threads) ==
+               std::vector<std::size_t>({1,5}));
+    }
+    // Pullback and pushforward commute; reducing one image and then the other
+    // agrees with selecting the final image directly (with indices preserved).
+    std::vector<Hom> pulled, pushed, both;
+    for (const auto& f : maps) {
+        pulled.push_back(alpha.compose(f));
+        pushed.push_back(f.compose(beta));
+        both.push_back(alpha.compose(f).compose(beta));
+    }
+    const auto combined = hom_image_basis_indices(maps, &alpha, &beta);
+    assert(hom_pushforward_image_basis_indices(pulled, beta) == combined);
+    assert(hom_pullback_image_basis_indices(pushed, alpha) == combined);
+    assert(hom_image_basis_indices(both) == combined);
+    std::vector<Hom> intermediate;
+    const auto pull_indices = hom_pullback_image_basis_indices(maps, alpha);
+    for (auto i : pull_indices) intermediate.push_back(alpha.compose(maps[i]));
+    std::vector<std::size_t> sequential;
+    for (auto i : hom_pushforward_image_basis_indices(intermediate, beta))
+        sequential.push_back(pull_indices[i]);
+    assert(sequential == combined);
+
+    // Quotient pushforward: y0 and y1 agree. The matrix overload avoids
+    // constructing this quotient map and has the same ordered image basis.
+    const auto quotient_relations = matrix({{0,1}}, 3);
+    const auto Q = std::make_shared<const Module>(quotient_relations);
+    const Hom quotient(Y, Q, matrix({{0}, {1}, {2}}, 3));
+    assert(hom_pushforward_image_basis_indices(maps, quotient) ==
+           std::vector<std::size_t>({1,4,5}));
+    assert(hom_image_basis_indices(maps, &alpha, &quotient) == combined);
+    assert(hom_image_basis_indices<Matrix>(maps, quotient_relations,
+        &alpha.generator_lift()) == combined);
+    // The source family need not be independent or span the full Hom space.
+    // Dependencies and zeros straddle several 32-map batches.
+    std::vector<Hom> batched(31, maps[0]);
+    batched.insert(batched.end(), maps.begin(), maps.end());
+    batched.resize(97, maps[1]);
+    const std::atomic<int> budget{2};
+    assert(hom_image_basis_indices(batched, &alpha, &beta, 1, &budget) ==
+           std::vector<std::size_t>({32,36}));
+    std::vector<Matrix> lifts;
+    for (const auto& f : batched) lifts.push_back(alpha.compose(f).compose(beta).generator_lift());
+    auto coefficients = matrix_family_coefficients_modulo_target_relations(lifts, B->presentation());
+    coefficients.column_reduction_triangular();
+    std::vector<std::size_t> reference;
+    for (std::ptrdiff_t i = 0; i < coefficients.get_num_cols(); ++i)
+        if (!coefficients.is_zero(i)) reference.push_back(i);
+    assert(hom_image_basis_indices(batched, &alpha, &beta, 3) == reference);
+    assert(homomorphism_coefficients(maps).data == before.data);
+
+    const std::vector<Hom> empty;
+    assert(hom_image_basis_indices(empty).empty());
+    assert(hom_image_basis_indices(maps) == std::vector<std::size_t>({1,2,4,5}));
+    const Hom zero_alpha(A, X, matrix({{}, {}, {}}, 2));
+    const Hom zero_beta(Y, B, matrix({{}, {}, {}}, 3));
+    assert(hom_pullback_image_basis_indices(maps, zero_alpha).empty());
+    assert(hom_pushforward_image_basis_indices(maps, zero_beta).empty());
+    const auto Z = free(0);
+    assert(hom_pullback_image_basis_indices(maps, Hom(Z, X, matrix({}, 2))).empty());
+    rejects([&] { hom_pullback_image_basis_indices(maps, beta); });
+    rejects([&] { hom_pushforward_image_basis_indices(maps, alpha); });
+    auto mixed = maps;
+    mixed.push_back(Hom(A, Y, matrix({{}, {}, {}}, 3)));
+    rejects([&] { hom_image_basis_indices(mixed); });
+    rejects([&] { hom_image_basis_indices(maps, nullptr, nullptr, 0); });
+
+    // A target relation kills only generator columns at sufficiently late
+    // grades, including when source and target use separate coordinate grids.
+    const auto line = free(1);
+    auto late_presentation = matrix({}, 1);
+    set_geometric_degrees(late_presentation, {}, vec<Degree>{{1,1}});
+    const auto late = std::make_shared<const Module>(late_presentation);
+    auto torsion_presentation = matrix({{0}}, 1);
+    set_geometric_degrees(torsion_presentation, vec<Degree>{{1,1}}, vec<Degree>{zero});
+    const auto torsion = std::make_shared<const Module>(torsion_presentation);
+    const Hom q(line, torsion, matrix({{0}}, 1));
+    auto late_lift = matrix({{0}}, 1);
+    set_geometric_degrees(late_lift, vec<Degree>{{1,1}}, vec<Degree>{zero});
+    const Hom later(late, line, late_lift);
+    const std::vector<Hom> identity{Hom(line, line, matrix({{0}}, 1))};
+    assert(hom_pushforward_image_basis_indices(identity, q) == std::vector<std::size_t>{0});
+    assert(hom_image_basis_indices(identity, &later, &q).empty());
+}
+
 int main() {
+    hom_pullback_pushforward_images<Mat>();
+    hom_pullback_pushforward_images<R2GradedSparseMatrix<int, CompactStorage<int>>>();
+    hom_pullback_pushforward_images<GridGradedSparseMatrix<double, 2, int>>();
     containment(); presentation_adapters(); matrix_families();
     matrix_families_modulo_relations<Mat>();
     matrix_families_modulo_relations<R2GradedSparseMatrix<int, CompactStorage<int>>>();

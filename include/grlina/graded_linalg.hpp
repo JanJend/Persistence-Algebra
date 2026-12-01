@@ -16,6 +16,7 @@
 #include <grlina/module/submodule.hpp>
 #include <grlina/hom_interface.hpp>
 #include <grlina/module/constructions.hpp>
+#include <grlina/random_presentation.hpp>
 #include <grlina/module/epsilon.hpp>
 #include <grlina/isomorphism_test.hpp>
 #include <grlina/invariants/hilbert_function.hpp>

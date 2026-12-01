@@ -408,6 +408,7 @@ struct MatrixStorageTraits<vec<Index>, Index, CSCStorage<Index>> {
 
     static void append_col(Storage& data, const Column& values) { data.append_col(values); }
     static void append_col(Storage& data, Column&& values) { data.append_col(values); }
+    static void append_col(Storage& data, CSCColumnView<Index> values) { data.append_col(values); }
 
     GRLINA_CSC_SLOW_OPERATION
     static void clear_col(Storage& data, Index i) { data.clear_col(i); }
