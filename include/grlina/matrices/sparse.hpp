@@ -714,22 +714,53 @@ struct SparseMatrix : public MatrixUtil<vec<index>, index, SparseMatrix<index, S
     // holds at most about twice its entries.
     void fast_rev_row_op(index i, index j){
         GRLINA_ASSERT(i != j);
+        append_to_cols_of_row(i, j);
+        rev_add_to(this->_rows[i], this->_rows[j]);
+    }
+
+    // Adds the rows sources to row j, as fast_rev_row_op(i, j) for each i in sources, which
+    // must not contain j. Their sum is merged into row j once; a row that receives many
+    // operations is often long, and merging it per operation dominated the cost.
+    void fast_rev_row_ops(const vec<index>& sources, index j){
+        if (sources.size() == 1) {
+            fast_rev_row_op(sources.front(), j);
+            return;
+        }
+        thread_local vec<index> sum;
+        sum.clear();
+        for (index i : sources) {
+            GRLINA_ASSERT(i != j);
+            append_to_cols_of_row(i, j);
+            sum.insert(sum.end(), this->_rows[i].begin(), this->_rows[i].end());
+        }
+        std::sort(sum.begin(), sum.end(), std::greater<index>());
+        cancel_pairs(sum);
+        rev_add_to(sum, this->_rows[j]);
+    }
+
+    // Appends j to the columns of row i; see fast_rev_row_op.
+    void append_to_cols_of_row(index i, index j){
         for(index k : this->_rows[i]){
             this->edit_col(k, [j](auto& column) {
                 if (column.size() == column.capacity()) {
                     std::sort(column.begin(), column.end());
-                    auto out = column.begin();
-                    for (auto it = column.begin(); it != column.end();) {
-                        auto next = std::find_if(it, column.end(), [&](index x) { return x != *it; });
-                        if ((next - it) % 2) *out++ = *it;
-                        it = next;
-                    }
-                    column.resize(static_cast<std::size_t>(out - column.begin()));
+                    cancel_pairs(column);
                 }
                 column.push_back(j);
             });
         }
-        rev_add_to(this->_rows[i], this->_rows[j]);
+    }
+
+    // Keeps the entries of odd multiplicity of a sorted list, once each.
+    template<class Entries>
+    static void cancel_pairs(Entries& entries){
+        auto out = entries.begin();
+        for (auto it = entries.begin(); it != entries.end();) {
+            auto next = std::find_if(it, entries.end(), [&](index x) { return x != *it; });
+            if ((next - it) % 2) *out++ = *it;
+            it = next;
+        }
+        entries.resize(static_cast<std::size_t>(out - entries.begin()));
     }
 
     // Adds the i-th row to the j-th. This is so expensive because of the reindexing, we might want to use some list type instead.

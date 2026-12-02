@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -34,22 +36,106 @@ using pair = std::pair<T, T>;
 template <typename T>
 using set = std::set<T>;
 
-/** Run independent indexed jobs with bounded workers; join before propagating errors. */
+/** Worker threads shared by every parallel_for, started on first use and kept until
+ * the program ends, since starting threads per call costs too much for short loops.
+ * The caller of a job works on it together with up to threads - 1 idle workers. A
+ * parallel_for inside a job is a job of its own that its caller can finish alone,
+ * so nested calls never wait for busy workers.
+ */
+class ThreadPool {
+public:
+    static ThreadPool& shared() {
+        static ThreadPool pool;
+        return pool;
+    }
+
+    void run(std::size_t count, std::size_t threads, const std::function<void(std::size_t)>& function) {
+        Job job(count, threads - 1, std::max<std::size_t>(1, count / (8 * threads)), function);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            while (workers_.size() < job.helpers) workers_.emplace_back([this] { work(); });
+            jobs_.push_back(&job);
+        }
+        wake_.notify_all();
+        job.run();
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (auto it = std::find(jobs_.begin(), jobs_.end(), &job); it != jobs_.end()) jobs_.erase(it);
+            done_.wait(lock, [&] { return job.active == 0; });
+        }
+        if (job.error) std::rethrow_exception(job.error);
+    }
+
+    ~ThreadPool() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        for (auto& worker : workers_) worker.join();
+    }
+
+private:
+    struct Job {
+        Job(std::size_t count, std::size_t helpers, std::size_t chunk, const std::function<void(std::size_t)>& function)
+            : count(count), helpers(helpers), chunk(chunk), function(function) {}
+        const std::size_t count;
+        std::size_t helpers; // Workers that may still join; guarded by the pool mutex.
+        std::size_t active = 0; // Workers inside run(); guarded by the pool mutex.
+        const std::size_t chunk;
+        const std::function<void(std::size_t)>& function;
+        std::atomic<std::size_t> next{0};
+        std::mutex error_mutex;
+        std::exception_ptr error;
+
+        void run() {
+            for (std::size_t begin; (begin = next.fetch_add(chunk)) < count;) {
+                try {
+                    for (std::size_t i = begin; i < std::min(count, begin + chunk); ++i) function(i);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!error) error = std::current_exception();
+                    next = count;
+                }
+            }
+        }
+    };
+
+    void work() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (true) {
+            wake_.wait(lock, [&] { return stop_ || !jobs_.empty(); });
+            if (stop_) return;
+            Job* job = jobs_.front();
+            if (--job->helpers == 0 || job->next >= job->count) jobs_.erase(jobs_.begin());
+            ++job->active;
+            lock.unlock();
+            job->run();
+            lock.lock();
+            if (--job->active == 0) done_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    std::vector<Job*> jobs_; // Jobs that idle workers may join, oldest first.
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+};
+
+/** Run independent indexed jobs with at most threads workers of the shared pool.
+ * After an error no further jobs start, and it propagates once all workers stopped.
+ */
 template<class Function>
 void parallel_for(std::size_t count, int threads, Function&& function) {
     if (threads < 1) throw std::invalid_argument("Thread count must be positive");
     if (count == 0) return;
     const auto workers = std::min(count, static_cast<std::size_t>(threads));
-    auto run = [&](std::size_t worker) {
-        for (std::size_t i = worker; i < count; i += workers) function(i);
-    };
-    // ponytail: launch per batch; add a persistent pool only if launch cost matters.
-    std::vector<std::future<void>> pending;
-    pending.reserve(workers - 1);
-    for (std::size_t worker = 1; worker < workers; ++worker)
-        pending.push_back(std::async(std::launch::async, run, worker));
-    run(0);
-    for (auto& worker : pending) worker.get();
+    if (workers == 1) {
+        for (std::size_t i = 0; i < count; ++i) function(i);
+        return;
+    }
+    ThreadPool::shared().run(count, workers, std::function<void(std::size_t)>(std::ref(function)));
 }
 
 // Declare array formatting before the container formatters so nested degree
