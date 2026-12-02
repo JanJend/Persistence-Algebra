@@ -42,93 +42,41 @@ inline void make_canonical(HomBasis& basis) {
     basis = std::move(result);
 }
 
-/** The relations of a presentation in local row coordinates, with their triangular
- * reductions up to a degree: one relation per pivot row, whose lowest entry is that row.
- * Normal forms modulo the relations (no entry on a pivot row) are unique, so they do not
- * depend on which reduction is used. Reductions are cached by the set of relations of
- * degree <= d, so degrees admitting the same relations share one; reuse one object for
+/** Reductions of a presentation's relations, in local row coordinates, at the degrees where
+ * they are needed. One RelationReduction (graded_linear_system.hpp) is built for each set of
+ * relations of degree <= d and shared by all degrees with the same set; reuse one cache for
  * all Hom spaces into the same target.
  */
 template<class Matrix>
-class RelationReductions {
+class RelationReductionCache {
 public:
     using Index = matrix_index_t<Matrix>;
     using Degree = base_degree<Matrix>;
-    using Pivots = std::unordered_map<Index, vec<Index>>; // pivot row -> reduced relation ending there
 
-    // Only the first relation_count columns count as relations (all if negative).
-    RelationReductions(const Matrix& presentation, const vec<Index>* entry_to_row = nullptr,
-                       Index relation_count = -1)
-        : presentation_(presentation), entry_to_row_(entry_to_row),
-          relations_(relation_count < 0 ? presentation.get_num_cols() : relation_count),
-          translated_(relations_.size(), 0) {}
+    explicit RelationReductionCache(const Matrix& presentation, const vec<Index>* entry_to_row = nullptr)
+        : presentation_(presentation), entry_to_row_(entry_to_row) {}
 
-    // Relation j in local rows, translated on first use.
-    const vec<Index>& relation(Index j) {
-        if (!translated_[j]) {
-            for (auto entry : presentation_.column(j))
-                relations_[j].push_back(entry_to_row_ ? (*entry_to_row_)[entry] : entry);
-            std::sort(relations_[j].begin(), relations_[j].end());
-            translated_[j] = 1;
-        }
-        return relations_[j];
-    }
-
-    struct Reduction {
-        Pivots pivots;
-        vec<Index> independent; // original relations spanning the same space, one per pivot
-    };
-
-    const Pivots& at(const Degree& d) { return reduction(d).pivots; }
-    const vec<Index>& independent_relations(const Degree& d) { return reduction(d).independent; }
-
-    const Reduction& reduction(const Degree& d) {
+    const RelationReduction<Index>& at(const Degree& d) {
         vec<Index> below;
-        for (Index j = 0; j < static_cast<Index>(relations_.size()); ++j)
+        for (Index j = 0; j < presentation_.get_num_cols(); ++j)
             if (Degree_traits<Degree>::smaller_equal(presentation_.col_degrees[j], d)) below.push_back(j);
-        auto [cached, inserted] = by_relations_.try_emplace(std::move(below));
-        if (inserted && !cached->first.empty()) {
-            SparseMatrix<Index> reduced(0, presentation_.get_num_rows());
-            for (Index j : cached->first) reduced.append_col(relation(j));
-            reduced.compute_num_cols();
-            reduced.column_reduction_triangular();
-            for (const auto& [pivot, column] : reduced.pivots) {
-                const auto& entries = reduced.column(column);
-                cached->second.pivots.emplace(pivot, vec<Index>(entries.begin(), entries.end()));
-                // Left-to-right reduction keeps a column nonzero iff it is independent of earlier ones.
-                cached->second.independent.push_back(cached->first[column]);
-            }
-            std::sort(cached->second.independent.begin(), cached->second.independent.end());
+        auto found = by_relations_.find(below);
+        if (found != by_relations_.end()) return found->second;
+        RelationReduction<Index> reduction(presentation_.get_num_rows());
+        for (Index j : below) {
+            vec<Index> relation;
+            for (auto entry : presentation_.column(j)) relation.push_back(entry_to_row_ ? (*entry_to_row_)[entry] : entry);
+            std::sort(relation.begin(), relation.end());
+            reduction.push(std::move(relation));
         }
-        return cached->second;
+        return by_relations_.emplace(std::move(below), std::move(reduction)).first->second;
     }
 
 private:
     const Matrix& presentation_;
     const vec<Index>* entry_to_row_;
-    vec<vec<Index>> relations_;
-    vec<char> translated_;
-    std::map<vec<Index>, Reduction> by_relations_;
+    std::map<vec<Index>, RelationReduction<Index>> by_relations_;
 };
-
-/** Replaces the sorted vector v by its normal form modulo reduced relations (pivot row ->
- * relation ending there): the unique representative with no entry on a pivot row. */
-template<class Index>
-void normalise_modulo(const std::unordered_map<Index, vec<Index>>& pivots, vec<Index>& v) {
-    if (pivots.empty()) return;
-    // Clear pivot rows from the top; a relation ending at r changes only rows <= r.
-    std::size_t end = v.size();
-    while (end > 0) {
-        const Index r = v[end - 1];
-        auto it = pivots.find(r);
-        if (it == pivots.end()) {
-            --end;
-            continue;
-        }
-        Column_traits<vec<Index>, Index>::add_to(it->second, v);
-        end = static_cast<std::size_t>(std::lower_bound(v.begin(), v.end(), r) - v.begin());
-    }
-}
 
 /** Appends the image of source generator c under map j of a HomBasis (as target generators)
  * to image; entries are sorted by generator, so the image is one contiguous range. */
@@ -234,11 +182,11 @@ template<class Matrix>
 HomBasis hom_restrict_source(const HomBasis& basis, const Matrix& source,
                              matrix_index_t<Matrix> first_new_relation, const Matrix& target,
                              const vec<matrix_index_t<Matrix>>* entry_to_row = nullptr,
-                             RelationReductions<Matrix>* target_reductions = nullptr) {
+                             RelationReductionCache<Matrix>* target_reductions = nullptr) {
     using Index = matrix_index_t<Matrix>;
     using Degree = base_degree<Matrix>;
     if (basis.get_num_cols() == 0 || first_new_relation >= source.get_num_cols()) return basis;
-    std::optional<RelationReductions<Matrix>> own_reductions;
+    std::optional<RelationReductionCache<Matrix>> own_reductions;
     if (!target_reductions) target_reductions = &own_reductions.emplace(target, entry_to_row);
     const std::ptrdiff_t target_rows = target.get_num_rows();
 
@@ -248,7 +196,7 @@ HomBasis hom_restrict_source(const HomBasis& basis, const Matrix& source,
     vec<vec<std::ptrdiff_t>> obstructions(basis.get_num_cols());
     bool obstructed = false;
     for (const auto& [d, relations] : relations_at) {
-        const auto& pivots = target_reductions->at(d);
+        const auto& reduction = target_reductions->at(d);
         for (Index j : relations) {
             vec<Index> generators;
             for (auto entry : source.column(j)) generators.push_back(entry_to_row ? (*entry_to_row)[entry] : entry);
@@ -256,7 +204,7 @@ HomBasis hom_restrict_source(const HomBasis& basis, const Matrix& source,
             for (std::ptrdiff_t m = 0; m < basis.get_num_cols(); ++m) {
                 vec<Index> image;
                 for (Index c : generators) add_hom_map_image(basis, m, c, target_rows, image);
-                normalise_modulo(pivots, image);
+                image = reduction.normal_form(std::move(image));
                 for (Index r : image) obstructions[m].push_back(offset + r);
                 obstructed |= !image.empty();
             }
@@ -284,7 +232,7 @@ HomBasis hom_quotient_target(const HomBasis& basis, const Matrix& source,
                              matrix_index_t<Matrix> first_new_relation,
                              const vec<matrix_index_t<Matrix>>* entry_to_row = nullptr,
                              bool check_lifts = true,
-                             RelationReductions<Matrix>* target_reductions = nullptr) {
+                             RelationReductionCache<Matrix>* target_reductions = nullptr) {
     using Index = matrix_index_t<Matrix>;
     using Degree = base_degree<Matrix>;
     using DT = Degree_traits<Degree>;
@@ -311,14 +259,14 @@ HomBasis hom_quotient_target(const HomBasis& basis, const Matrix& source,
         if (below(source.row_degrees[c])) affected_at[source.row_degrees[c]].push_back(c);
     if (affected_at.empty()) return basis;
 
-    std::optional<RelationReductions<Matrix>> own_reductions;
+    std::optional<RelationReductionCache<Matrix>> own_reductions;
     if (!target_reductions) target_reductions = &own_reductions.emplace(target, entry_to_row);
     const std::ptrdiff_t target_rows = target.get_num_rows();
     // Normal forms of the affected generators, by generator.
-    std::unordered_map<Index, const typename RelationReductions<Matrix>::Pivots*> affected;
+    std::unordered_map<Index, const RelationReduction<Index>*> affected;
     for (const auto& [d, generators] : affected_at) {
-        const auto& pivots = target_reductions->at(d);
-        for (Index c : generators) affected.emplace(c, &pivots);
+        const auto* reduction = &target_reductions->at(d);
+        for (Index c : generators) affected.emplace(c, reduction);
     }
     vec<vec<std::ptrdiff_t>> columns;
     vec<Index> image;
@@ -329,13 +277,13 @@ HomBasis hom_quotient_target(const HomBasis& basis, const Matrix& source,
             const Index c = static_cast<Index>(*it / target_rows);
             auto group_end = it;
             while (group_end != entries.end() && *group_end / target_rows == c) ++group_end;
-            auto pivots = affected.find(c);
-            if (pivots == affected.end()) {
+            auto reduction = affected.find(c);
+            if (reduction == affected.end()) {
                 column.insert(column.end(), it, group_end);
             } else {
                 image.clear();
                 for (auto e = it; e != group_end; ++e) image.push_back(static_cast<Index>(*e % target_rows));
-                normalise_modulo(*pivots->second, image);
+                image = reduction->second->normal_form(std::move(image));
                 for (Index r : image) column.push_back(std::ptrdiff_t(c) * target_rows + r);
             }
             it = group_end;

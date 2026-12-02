@@ -130,13 +130,65 @@ vec<index>index_pair_to_position(index row_index,
 
 /** Algorithm B system A^t (x) coker B. Returns S and, per generator i of A, the
  * generators of B mapping to the basis of (coker B)_{deg i} that indexes column
- * block i of S. Local cokernels at all degrees of A are independent jobs.
+ * block i of S. For two-parameter degrees the local reductions of B are shared
+ * along a tree of the degrees of A; otherwise every degree is an independent job.
  */
 template <typename D, typename index, typename DERIVED, typename Storage>
 std::pair<SparseMatrix<index>, array<index>> hom_exactness_system(
     const GradedSparseMatrix<D, index, DERIVED, Storage>& A,
     const GradedSparseMatrix<D, index, DERIVED, Storage>& B, int threads = 1) {
     const std::size_t num_gens = A.get_num_rows();
+    if constexpr (is_bigraded_coordinate_degree<D>::value) {
+        // Local reductions of B are shared along a tree of the degrees of A.
+        const auto& relations = static_cast<const DERIVED&>(B);
+        auto below = [&](index r, const D& degree) { return Degree_traits<D>::smaller_equal(B.row_degrees[r], degree); };
+        // The generators below deg i outside the pivots map to a basis of (coker B)_{deg i}.
+        array<index> S_column_partition(num_gens);
+        for_each_relation_reduction(relations, B.col_degrees, A.row_degrees, threads,
+            [&](std::size_t i, const RelationReduction<index>& reduction) {
+                for (index r = 0; r < B.get_num_rows(); ++r)
+                    if (below(r, A.row_degrees[i]) && !reduction.is_pivot(r)) S_column_partition[i].push_back(r);
+            });
+        // At deg r_j, only the basis generators at the degrees of the generators of r_j
+        // need normal forms, in positions of the local basis.
+        vec<vec<index>> needed(A.get_num_cols());
+        vec<vec<vec<index>>> normals(A.get_num_cols());
+        vec<index> row_offsets(A.get_num_cols() + 1, 0);
+        for_each_relation_reduction(relations, B.col_degrees, A.col_degrees, threads,
+            [&](std::size_t j, const RelationReduction<index>& reduction) {
+                vec<index> basis;
+                for (index r = 0; r < B.get_num_rows(); ++r)
+                    if (below(r, A.col_degrees[j]) && !reduction.is_pivot(r)) basis.push_back(r);
+                for (index i : A.column(j))
+                    needed[j].insert(needed[j].end(), S_column_partition[i].begin(), S_column_partition[i].end());
+                std::sort(needed[j].begin(), needed[j].end());
+                needed[j].erase(std::unique(needed[j].begin(), needed[j].end()), needed[j].end());
+                for (index g : needed[j]) {
+                    auto& positions = normals[j].emplace_back();
+                    for (index r : reduction.normal_form({g})) {
+                        const auto it = std::lower_bound(basis.begin(), basis.end(), r);
+                        GRLINA_ASSERT(it != basis.end() && *it == r);
+                        positions.push_back(index(it - basis.begin()));
+                    }
+                }
+                row_offsets[j + 1] = index(basis.size());
+            });
+        for (std::size_t j = 0; j < A.get_num_cols(); ++j) row_offsets[j + 1] += row_offsets[j];
+        vec<index> column_offsets(num_gens + 1, 0);
+        for (std::size_t i = 0; i < num_gens; ++i)
+            column_offsets[i + 1] = column_offsets[i] + S_column_partition[i].size();
+        SparseMatrix<index> S(column_offsets.back(), 0, array<index>(column_offsets.back(), vec<index>()));
+        S.set_num_rows(row_offsets.back());
+        parallel_for(num_gens, threads, [&](std::size_t i) {
+            for (index j : A._rows[i])
+                for (std::size_t k = 0; k < S_column_partition[i].size(); ++k) {
+                    const auto it = std::lower_bound(needed[j].begin(), needed[j].end(), S_column_partition[i][k]);
+                    for (index entry : normals[j][it - needed[j].begin()])
+                        S.data[column_offsets[i] + k].push_back(entry + row_offsets[j]);
+                }
+        });
+        return {std::move(S), std::move(S_column_partition)};
+    }
     const std::size_t num_degrees = num_gens + A.get_num_cols();
     vec<SparseMatrix<index, Storage>> B_local_spaces(num_degrees);
     // gens below the degree, and the (local!) subset of them mapping to a basis.
@@ -145,7 +197,13 @@ std::pair<SparseMatrix<index>, array<index>> hom_exactness_system(
         auto [presentation, gens] = B.map_at_degree_pair(
             p < num_gens ? A.row_degrees[p] : A.col_degrees[p - num_gens]);
         vec<index> basisLift;
-        B_local_spaces[p] = presentation.coKernel(false, &basisLift);
+        if (p < num_gens) {
+            // Generator degrees need only the basis; triangular reduction finds the same pivots.
+            presentation.column_reduction_triangular();
+            basisLift = presentation.coKernel_basis(true);
+        } else {
+            B_local_spaces[p] = presentation.coKernel(false, &basisLift);
+        }
         B_local_basislifts[p] = {std::move(gens), std::move(basisLift)};
     });
 
@@ -909,8 +967,9 @@ SparseMatrix<std::ptrdiff_t, Storage> hom_basis_coefficients(
             entries.push_back(std::ptrdiff_t(c) * context.rows() + r);
         }
         std::sort(entries.begin(), entries.end());
-        columns[j] = context.normal(entries);
+        columns[j] = std::move(entries);
     });
+    context.normalize_columns(columns, threads);
     result.assign_data(std::move(columns));
     result.column_reduction_triangular(true);
     return result;
@@ -1010,7 +1069,25 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
     index S_index = 0;
 
     vec<vec<index>> basislifts(A.get_num_rows());
-    parallel_for(basislifts.size(), threads, [&](std::size_t i) {
+    bool shared_reductions = false;
+    if constexpr (!matrix_grid_backed_v<Matrix> && is_bigraded_coordinate_degree<D>::value) {
+        if (row_indices_B.empty()) {
+            // Local reductions of B are shared along a tree of the generator degrees of A.
+            shared_reductions = true;
+            for_each_relation_reduction(B, B.col_degrees, A.row_degrees, threads,
+                [&](std::size_t i, const RelationReduction<index>& reduction) {
+                    for (index r = 0; r < B.get_num_rows(); ++r)
+                        if (Degree_traits<D>::smaller_equal(B.row_degrees[r], A.row_degrees[i]) && !reduction.is_pivot(r))
+                            basislifts[i].push_back(r);
+                });
+        }
+    }
+    if (!shared_reductions) parallel_for(basislifts.size(), threads, [&](std::size_t i) {
+        // A generator of A with no generator of B below it has no unknowns.
+        bool target_below = false;
+        for (index r = 0; r < B.get_num_rows() && !target_below; ++r)
+            target_below = source_above_target(A.row_degrees[i], B.row_degrees[r]);
+        if (!target_below) return;
         // Compute the target space B_alpha for each generator of A to minimise the number of variables.
         auto [B_alpha, rows_alpha] = [&] {
             if constexpr (matrix_grid_backed_v<Matrix>)
@@ -1233,8 +1310,9 @@ hom_shift_quotient_coefficients(
             std::sort(obstruction.begin(), obstruction.end());
             std::sort(q.begin(), q.end());
             obstructions[j] = std::move(obstruction);
-            payloads[j] = context.normal(q);
+            payloads[j] = std::move(q);
         });
+        context.normalize_columns(payloads, threads);
         late.assign_data(std::move(obstructions));
         values.assign_data(std::move(payloads));
         values.compute_num_cols();

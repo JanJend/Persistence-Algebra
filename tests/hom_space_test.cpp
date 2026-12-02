@@ -175,6 +175,49 @@ void compare_hom_algorithms() {
     }
 }
 
+// The tree of local reductions agrees with independent full reductions at every grade.
+void local_relation_reductions() {
+    using Degree = Mat::degree_type;
+    std::mt19937 random(9134021);
+    const int rows = 30, columns = 45;
+    Mat relations(columns, rows);
+    vec<Degree> row_degrees(rows), column_degrees(columns);
+    for (auto& degree : row_degrees) degree = {double(random() % 5), double(random() % 5)};
+    for (auto& degree : column_degrees) degree = {double(random() % 9) / 2, double(random() % 9) / 2 + 1};
+    array<int> data(columns);
+    for (int c = 0; c < columns; ++c)
+        for (int r = 0; r < rows; ++r)
+            if (Degree_traits<Degree>::smaller_equal(row_degrees[r], column_degrees[c]) && random() % 3 == 0)
+                data[c].push_back(r);
+    relations.assign_data(std::move(data));
+    set_geometric_degrees(relations, column_degrees, row_degrees);
+    vec<Degree> grades(60); // Repeated grades are visited once per index.
+    for (auto& grade : grades) grade = {double(random() % 11) / 2, double(random() % 11) / 2};
+    const auto reducers = prepare_target_relation_reducers(relations, grades);
+    for (int threads : {1, 3}) {
+        vec<int> visits(grades.size(), 0);
+        for_each_relation_reduction(relations, geometric_col_degrees(relations), grades, threads,
+            [&](std::size_t i, const RelationReduction<int>& reduction) {
+                ++visits[i];
+                const auto& reducer = reducers.at(grades[i]);
+                for (int r = 0; r < rows; ++r) assert(reduction.is_pivot(r) == (reducer.pivots.count(r) > 0));
+                std::mt19937 local{unsigned(i)};
+                for (int trial = 0; trial < 8; ++trial) {
+                    vec<int> entries;
+                    for (int r = 0; r < rows; ++r) if (local() % 4 == 0) entries.push_back(r);
+                    auto expected = entries;
+                    for (int r : entries) {
+                        const auto pivot = reducer.pivots.find(r);
+                        if (pivot != reducer.pivots.end())
+                            Column_traits<vec<int>, int>::add_to(reducer.column(pivot->second), expected);
+                    }
+                    assert(reduction.normal_form(entries) == expected);
+                }
+            });
+        for (int count : visits) assert(count == 1);
+    }
+}
+
 void unshift_lifting_obstructions() {
     // X = [0,3) + [1,2). The shifted second-to-first map uses an
     // already-born target generator, but does not lift to an endomorphism.
@@ -352,6 +395,7 @@ int main() {
     coefficient_quotient_in_place<CompactStorage<std::ptrdiff_t>>();
     coefficient_quotient_in_place<vec<vec<std::ptrdiff_t>>>();
     hom_space_test();
+    local_relation_reductions();
     unshift_lifting_obstructions();
     compare_hom_algorithms<Mat>();
     compare_hom_algorithms<R2GradedSparseMatrix<int, CompactStorage<int>>>();

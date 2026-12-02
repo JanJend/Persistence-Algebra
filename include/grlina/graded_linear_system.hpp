@@ -583,6 +583,133 @@ Matrix graded_kernel_with_pivots(Matrix& matrix, bool dense_pivots = false) {
 // 3. Linear systems: known-basis substitution and general graded reduction
 // ---------------------------------------------------------------------------
 
+/** Relation columns, triangularly reduced as a stack: appending a column
+ * reduces only that column, so popping restores the previous reduction.
+ */
+template<class Index>
+class RelationReduction {
+    vec<vec<Index>> columns_;
+    vec<Index> owner_; // The column whose pivot is this row, or -1.
+public:
+    explicit RelationReduction(Index rows) : owner_(rows, -1) {}
+    std::size_t size() const { return columns_.size(); }
+    bool is_pivot(Index row) const { return owner_[row] >= 0; }
+    void push(vec<Index> column) {
+        while (!column.empty() && owner_[column.back()] >= 0)
+            Column_traits<vec<Index>, Index>::add_to(columns_[owner_[column.back()]], column);
+        if (!column.empty()) owner_[column.back()] = Index(columns_.size());
+        columns_.push_back(std::move(column));
+    }
+    void pop_to(std::size_t size) {
+        for (; columns_.size() > size; columns_.pop_back())
+            if (!columns_.back().empty()) owner_[columns_.back().back()] = -1;
+    }
+    /** The representative of a sorted row set without pivot entries. It is
+     * unique, so it equals the reduction by a fully reduced basis.
+     */
+    vec<Index> normal_form(vec<Index> rows) const {
+        vec<Index> result;
+        while (!rows.empty()) {
+            if (owner_[rows.back()] < 0) {
+                result.push_back(rows.back());
+                rows.pop_back();
+            } else {
+                Column_traits<vec<Index>, Index>::add_to(columns_[owner_[rows.back()]], rows);
+            }
+        }
+        std::reverse(result.begin(), result.end());
+        return result;
+    }
+};
+
+/** Call visit(i, reduction) with the relation columns of degree <= grades[i]
+ * for every i; calls for different grades may run concurrently. A relation of
+ * degree <= g involves only generators of degree <= g, so passing to a larger
+ * grade only appends columns. Pivot rows and normal forms depend only on the
+ * span, hence not on the order of visits. Two-parameter grades are visited
+ * depth first in a tree labelled by componentwise minima and split at the
+ * median, alternately by coordinate; leaving a node pops its columns. Every
+ * task starts at a subtree from scratch. Other grades are reduced from scratch.
+ */
+template<class Matrix, class Degree, class Visit>
+void for_each_relation_reduction(const Matrix& relations, const vec<Degree>& relation_degrees,
+                                 const vec<Degree>& grades, int threads, Visit&& visit) {
+    using Index = matrix_index_t<Matrix>;
+    using DT = Degree_traits<Degree>;
+    const Index rows = relations.get_num_rows();
+    vec<Index> all(relations.get_num_cols());
+    std::iota(all.begin(), all.end(), Index(0));
+    if constexpr (!is_bigraded_coordinate_degree<Degree>::value) {
+        parallel_for(grades.size(), threads, [&](std::size_t i) {
+            RelationReduction<Index> reduction(rows);
+            for (Index c : all)
+                if (DT::smaller_equal(relation_degrees[c], grades[i])) reduction.push(relations.get_col(c));
+            visit(i, reduction);
+        });
+    } else {
+        vec<std::size_t> order(grades.size());
+        std::iota(order.begin(), order.end(), std::size_t(0));
+        std::sort(order.begin(), order.end(), [&](auto a, auto b) { return grades[a] < grades[b]; });
+        vec<Degree> points;
+        vec<vec<std::size_t>> users; // Grade indices sharing each distinct point.
+        for (auto i : order) {
+            if (points.empty() || points.back() != grades[i]) { points.push_back(grades[i]); users.emplace_back(); }
+            users.back().push_back(i);
+        }
+        vec<std::size_t> ids(points.size()); // Permuted by the splits.
+        std::iota(ids.begin(), ids.end(), std::size_t(0));
+        auto split = [&](std::size_t begin, std::size_t end, int axis) {
+            const auto middle = begin + (end - begin) / 2;
+            std::nth_element(ids.begin() + begin, ids.begin() + middle, ids.begin() + end,
+                [&](std::size_t a, std::size_t b) {
+                    const auto& x = points[a];
+                    const auto& y = points[b];
+                    return x[axis] != y[axis] ? x[axis] < y[axis] : x[1 - axis] < y[1 - axis];
+                });
+            return middle;
+        };
+        auto descend = [&](auto&& self, std::size_t begin, std::size_t end, int axis,
+                           const vec<Index>& candidates, RelationReduction<Index>& reduction) -> void {
+            Degree meet = points[ids[begin]], join = meet;
+            for (auto p = begin + 1; p < end; ++p)
+                for (int a = 0; a < 2; ++a) {
+                    meet[a] = std::min(meet[a], points[ids[p]][a]);
+                    join[a] = std::max(join[a], points[ids[p]][a]);
+                }
+            const auto previous = reduction.size();
+            vec<Index> rest;
+            for (Index c : candidates) {
+                if (!DT::smaller_equal(relation_degrees[c], join)) continue;
+                if (DT::smaller_equal(relation_degrees[c], meet)) reduction.push(relations.get_col(c));
+                else rest.push_back(c);
+            }
+            if (end - begin == 1) {
+                for (auto i : users[ids[begin]]) visit(i, reduction);
+            } else {
+                const auto middle = split(begin, end, axis);
+                self(self, begin, middle, 1 - axis, rest, reduction);
+                self(self, middle, end, 1 - axis, rest, reduction);
+            }
+            reduction.pop_to(previous);
+        };
+        // Subtrees at the depth that gives about four tasks per worker.
+        struct Task { std::size_t begin, end; int axis; };
+        vec<Task> tasks;
+        const std::size_t wanted = threads > 1 ? 4 * std::size_t(threads) : 1;
+        auto plan = [&](auto&& self, std::size_t begin, std::size_t end, int axis, std::size_t count) -> void {
+            if (count <= 1 || end - begin <= 1) { tasks.push_back({begin, end, axis}); return; }
+            const auto middle = split(begin, end, axis);
+            self(self, begin, middle, 1 - axis, (count + 1) / 2);
+            self(self, middle, end, 1 - axis, count / 2);
+        };
+        if (!points.empty()) plan(plan, 0, points.size(), 0, wanted);
+        parallel_for(tasks.size(), threads, [&](std::size_t t) {
+            RelationReduction<Index> reduction(rows);
+            descend(descend, tasks[t].begin, tasks[t].end, tasks[t].axis, all, reduction);
+        });
+    }
+}
+
 /** Prepare fully reduced target-relation bases at the requested source grades.
  * At grade g, use precisely the relation columns born at degrees <= g.
  * The returned bases retain the target row coordinates and can be shared by

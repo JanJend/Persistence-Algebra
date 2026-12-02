@@ -932,15 +932,50 @@ class MatrixUtil{
     }
 
     /**
+     * @brief Triangular reduction with memory, indexing pivot rows by a vector.
+     * Returns false without changes if pivots are recorded or the row range exceeds
+     * four times the column count; the identity of operations is then no smaller.
+     * Pivots are not recorded, but the reduction is identical.
+     */
+    bool column_reduction_triangular_with_memory_dense(DERIVED& performed_ops, vec<index>& zero_cols) {
+        if (!pivots.empty()) return false;
+        index rows = 0;
+        for (index j = 0; j < num_cols; ++j) rows = std::max(rows, col_last(j) + 1);
+        if (std::int64_t(rows) > 4 * std::int64_t(num_cols) + 4096) return false;
+        vec<index> pivot_column(rows, -1);
+        for (index j = 0; j < num_cols; ++j) {
+            index p = col_last(j);
+            while (p >= 0 && pivot_column[p] >= 0) {
+                col_op(pivot_column[p], j);
+                performed_ops.col_op(pivot_column[p], j);
+                GRLINA_ASSERT(col_last(j) < p);
+                p = col_last(j);
+            }
+            if (p >= 0) pivot_column[p] = j;
+            else zero_cols.push_back(j);
+        }
+        return true;
+    }
+
+    /**
      * @brief Returns a basis for the kernel of the matrix via column reduction.
+     * Kernel columns are moved out of the operation matrix.
      *
      * @return DERIVED
      */
     DERIVED kernel() {
         DERIVED solution = DERIVED(num_cols, num_cols, "Identity");
         vec<index> basis_indices = vec<index>();
-        this->column_reduction_triangular_with_memory(solution, basis_indices);
-        return solution.restricted_domain_copy(basis_indices);
+        if (!column_reduction_triangular_with_memory_dense(solution, basis_indices))
+            this->column_reduction_triangular_with_memory(solution, basis_indices);
+        DERIVED result(basis_indices.size(), num_cols);
+        if constexpr (is_compact_storage_v<Storage>) {
+            result.resize_data(basis_indices.size());
+            for (std::size_t k = 0; k < basis_indices.size(); ++k) result.move_col_from(k, solution, basis_indices[k]);
+        } else {
+            for (index j : basis_indices) result.append_col(solution.take_col(j));
+        }
+        return result;
     }
 
 

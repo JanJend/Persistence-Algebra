@@ -7,6 +7,8 @@
 
 #include <atomic>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <cstddef>
 #include <grlina/matrices/graded.hpp>
@@ -200,15 +202,25 @@ template<class Matrix>
 class MapCoefficientContext {
     using Index = matrix_index_t<Matrix>;
     using Degree = typename Matrix::degree_type;
+    struct Reducers { std::once_flag once; std::map<Degree, SparseMatrix<Index>> bases; };
     vec<Degree> degrees_;
-    std::map<Degree, SparseMatrix<Index>> relations_;
+    Matrix target_;
     std::ptrdiff_t rows_;
+    int threads_;
+    std::shared_ptr<Reducers> relations_ = std::make_shared<Reducers>();
+
+    // Single normal forms use reducers prepared on first use; normalize_columns needs none.
+    const SparseMatrix<Index>& reducer_at(std::size_t column) const {
+        std::call_once(relations_->once, [&] {
+            relations_->bases = prepare_target_relation_reducers(target_, degrees_, threads_);
+        });
+        return relations_->bases.at(degrees_.at(column));
+    }
 
 public:
     MapCoefficientContext(const Matrix& source, const Matrix& target, int threads = 1)
-        : degrees_(geometric_row_degrees(source)),
-          relations_(prepare_target_relation_reducers(target, degrees_, threads)),
-          rows_(target.get_num_rows()) {
+        : degrees_(geometric_row_degrees(source)), target_(target),
+          rows_(target.get_num_rows()), threads_(threads) {
         if (rows_ && degrees_.size() > std::size_t(std::numeric_limits<std::ptrdiff_t>::max() / rows_))
             throw std::overflow_error("Flattened map coordinates exceed ptrdiff_t");
     }
@@ -217,7 +229,7 @@ public:
 
     template<class Output>
     void append_normal_column(std::size_t column, vec<Index> entries, Output& output) const {
-        const auto& reducer = relations_.at(degrees_.at(column));
+        const auto& reducer = reducer_at(column);
         const auto original = entries;
         for (Index row : original) {
             const auto pivot = reducer.pivots.find(row);
@@ -243,18 +255,50 @@ public:
         return result;
     }
 
+    /** Replace sorted map columns by their normal forms, as normal() gives
+     * them. Each source grade is visited once in a shared traversal of local
+     * relation reductions, so no reducers are prepared or stored.
+     */
+    void normalize_columns(vec<vec<std::ptrdiff_t>>& maps, int threads = 1) const {
+        struct Piece { std::size_t map; std::ptrdiff_t column; vec<Index> rows; };
+        vec<Piece> pieces;
+        vec<vec<std::size_t>> at_column(degrees_.size());
+        for (std::size_t j = 0; j < maps.size(); ++j) {
+            auto it = maps[j].begin();
+            while (it != maps[j].end()) {
+                if (*it < 0 || *it >= coefficient_rows())
+                    throw std::invalid_argument("Map coefficient outside the common presentation coordinates");
+                Piece piece{j, *it / rows_, {}};
+                do { piece.rows.push_back(Index(*it % rows_)); ++it; }
+                while (it != maps[j].end() && *it / rows_ == piece.column);
+                at_column[piece.column].push_back(pieces.size());
+                pieces.push_back(std::move(piece));
+            }
+        }
+        vec<Degree> grades;
+        vec<std::size_t> grade_column;
+        for (std::size_t c = 0; c < at_column.size(); ++c)
+            if (!at_column[c].empty()) { grades.push_back(degrees_[c]); grade_column.push_back(c); }
+        for_each_relation_reduction(target_, geometric_col_degrees(target_), grades, threads,
+            [&](std::size_t g, const RelationReduction<Index>& reduction) {
+                for (auto p : at_column[grade_column[g]])
+                    pieces[p].rows = reduction.normal_form(std::move(pieces[p].rows));
+            });
+        for (auto& map : maps) map.clear();
+        for (const auto& piece : pieces)
+            for (Index row : piece.rows) maps[piece.map].push_back(piece.column * rows_ + row);
+    }
+
     template<class Storage>
     void normalize(SparseMatrix<std::ptrdiff_t, Storage>& maps, int threads = 1) const {
         if (maps.get_num_rows() != coefficient_rows())
             throw std::invalid_argument("Map family has incompatible presentation coordinates");
-        if (threads == 1) {
-            for (std::ptrdiff_t j = 0; j < maps.get_num_cols(); ++j) maps.set_col(j, normal(maps.column(j)));
-        } else {
-            vec<vec<std::ptrdiff_t>> columns(maps.get_num_cols());
-            parallel_for(columns.size(), threads, [&](std::size_t j) { columns[j] = normal(maps.column(j)); });
-            // Matrix setters also change shared metadata, so publish after joining.
-            maps.assign_data(std::move(columns));
-        }
+        vec<vec<std::ptrdiff_t>> columns(maps.get_num_cols());
+        for (std::size_t j = 0; j < columns.size(); ++j)
+            columns[j].assign(maps.column(j).begin(), maps.column(j).end());
+        normalize_columns(columns, threads);
+        // Matrix setters also change shared metadata, so publish at once.
+        maps.assign_data(std::move(columns));
         maps.pivots.clear();
         maps.rows_computed = false;
         maps._rows.clear();
