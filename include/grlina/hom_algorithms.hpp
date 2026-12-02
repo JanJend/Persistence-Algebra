@@ -339,7 +339,7 @@ vec<DERIVED> hom_space_basis_new(
     
 
     S.compute_num_cols();
-    auto K = S.kernel();
+    auto K = S.kernel(row_op_threshold);
     K.cull_columns(row_op_threshold, false);
     K.compute_num_cols();
     K.column_reduction_triangular(true);
@@ -1069,25 +1069,39 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
     index S_index = 0;
 
     vec<vec<index>> basislifts(A.get_num_rows());
+    // A generator of A with no generator of B below it has no unknowns. It suffices
+    // to compare with the minimal generator degrees of B.
+    vec<index> minimal_targets;
+    for (index r = 0; r < B.get_num_rows(); ++r) {
+        auto below_r = [&](index m) { return StoredDT::smaller_equal(B.row_degrees[m], B.row_degrees[r]); };
+        if (std::any_of(minimal_targets.begin(), minimal_targets.end(), below_r)) continue;
+        minimal_targets.erase(std::remove_if(minimal_targets.begin(), minimal_targets.end(), [&](index m) {
+            return StoredDT::smaller_equal(B.row_degrees[r], B.row_degrees[m]); }), minimal_targets.end());
+        minimal_targets.push_back(r);
+    }
+    vec<index> generators; // The generators of A with unknowns.
+    for (index i = 0; i < A.get_num_rows(); ++i)
+        if (std::any_of(minimal_targets.begin(), minimal_targets.end(), [&](index r) {
+                return source_above_target(A.row_degrees[i], B.row_degrees[r]); }))
+            generators.push_back(i);
     bool shared_reductions = false;
     if constexpr (!matrix_grid_backed_v<Matrix> && is_bigraded_coordinate_degree<D>::value) {
         if (row_indices_B.empty()) {
             // Local reductions of B are shared along a tree of the generator degrees of A.
             shared_reductions = true;
-            for_each_relation_reduction(B, B.col_degrees, A.row_degrees, threads,
-                [&](std::size_t i, const RelationReduction<index>& reduction) {
+            vec<D> grades;
+            for (index i : generators) grades.push_back(A.row_degrees[i]);
+            for_each_relation_reduction(B, B.col_degrees, grades, threads,
+                [&](std::size_t k, const RelationReduction<index>& reduction) {
+                    const index i = generators[k];
                     for (index r = 0; r < B.get_num_rows(); ++r)
                         if (Degree_traits<D>::smaller_equal(B.row_degrees[r], A.row_degrees[i]) && !reduction.is_pivot(r))
                             basislifts[i].push_back(r);
                 });
         }
     }
-    if (!shared_reductions) parallel_for(basislifts.size(), threads, [&](std::size_t i) {
-        // A generator of A with no generator of B below it has no unknowns.
-        bool target_below = false;
-        for (index r = 0; r < B.get_num_rows() && !target_below; ++r)
-            target_below = source_above_target(A.row_degrees[i], B.row_degrees[r]);
-        if (!target_below) return;
+    if (!shared_reductions) parallel_for(generators.size(), threads, [&](std::size_t k) {
+        const index i = generators[k];
         // Compute the target space B_alpha for each generator of A to minimise the number of variables.
         auto [B_alpha, rows_alpha] = [&] {
             if constexpr (matrix_grid_backed_v<Matrix>)
@@ -1178,7 +1192,8 @@ auto hom_space_optimised_impl(const Matrix& A, const Matrix& B,
         system_stats(timer, "Mixed", S, equation_counter);
     }
 
-    auto K = S.kernel();
+    // Only the maps are kept, so operations need only be recorded on the Q unknowns.
+    auto K = KeepPresentationPairs ? S.kernel() : S.kernel(row_op_threshold);
     if constexpr (!KeepPresentationPairs) {
         K.cull_columns(row_op_threshold, false);
         K.compute_num_cols();
@@ -1453,7 +1468,7 @@ auto hom_space_no_opt_impl(
         system_stats(timer, "Naive", S, equation_counter);
     }
 
-    auto K = S.kernel();
+    auto K = S.kernel(row_op_threshold);
     K.cull_columns(row_op_threshold, false);
     K.compute_num_cols();
     K.column_reduction_triangular(true);

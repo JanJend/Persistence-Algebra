@@ -959,12 +959,16 @@ class MatrixUtil{
 
     /**
      * @brief Returns a basis for the kernel of the matrix via column reduction.
-     * Kernel columns are moved out of the operation matrix.
+     * Kernel columns are moved out of the operation matrix. With tracked >= 0, operations
+     * are recorded on the first tracked coordinates only, so the columns are the
+     * projections of the basis to them, and some may be zero.
      *
      * @return DERIVED
      */
-    DERIVED kernel() {
+    DERIVED kernel(index tracked = -1) {
         DERIVED solution = DERIVED(num_cols, num_cols, "Identity");
+        if (tracked >= 0)
+            for (index j = tracked; j < num_cols; ++j) solution.clear_col(j);
         vec<index> basis_indices = vec<index>();
         if (!column_reduction_triangular_with_memory_dense(solution, basis_indices))
             this->column_reduction_triangular_with_memory(solution, basis_indices);
