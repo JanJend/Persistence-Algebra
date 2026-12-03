@@ -38,7 +38,15 @@
 #include <utility>
 #include <vector>
 
+#ifndef GRLINA_LARGE_DATASETS
+#define GRLINA_LARGE_DATASETS 0
+#endif
+
 namespace graded_linalg {
+
+// Opt-in compiled policy: retain the existing cached path in ordinary builds.
+inline constexpr bool large_dataset_reductions = GRLINA_LARGE_DATASETS != 0;
+inline constexpr std::size_t large_dataset_reducer_cache_grades = 32;
 
 // All graded reduction algorithms live here; matrix headers only declare their
 // graded_kernel() entry points. Shared scheduling and column reduction serve

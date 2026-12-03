@@ -145,17 +145,23 @@ public:
                                    const Matrix& source, const Matrix& target, int threads = 1)
         : context_(source, target, threads) {
         std::vector<vec<std::ptrdiff_t>> normal_columns(
-            threads > 1 ? subspace.get_num_cols() + basis.get_num_cols() : 0);
+            threads > 1 || large_dataset_reductions ? subspace.get_num_cols() + basis.get_num_cols() : 0);
         parallel_for(normal_columns.size(), threads, [&](std::size_t j) {
-            normal_columns[j] = j < std::size_t(subspace.get_num_cols())
-                ? context_.normal(subspace.column(j)) : context_.normal(basis.column(j - subspace.get_num_cols()));
+            if constexpr (large_dataset_reductions) {
+                const auto& column = j < std::size_t(subspace.get_num_cols())
+                    ? subspace.column(j) : basis.column(j - subspace.get_num_cols());
+                normal_columns[j].assign(column.begin(), column.end());
+            } else normal_columns[j] = j < std::size_t(subspace.get_num_cols())
+                    ? context_.normal(subspace.column(j)) : context_.normal(basis.column(j - subspace.get_num_cols()));
         });
+        if constexpr (large_dataset_reductions) context_.normalize_columns(normal_columns, threads);
         for (std::ptrdiff_t j = 0; j < subspace.get_num_cols(); ++j) {
-            auto normal = threads == 1 ? context_.normal(subspace.column(j)) : std::move(normal_columns[j]);
+            auto normal = threads == 1 && !large_dataset_reductions
+                ? context_.normal(subspace.column(j)) : std::move(normal_columns[j]);
             denominator_.insert(Vector(normal.begin(), normal.end()));
         }
         for (std::ptrdiff_t j = 0; j < basis.get_num_cols(); ++j) {
-            auto normal = threads == 1 ? context_.normal(basis.column(j))
+            auto normal = threads == 1 && !large_dataset_reductions ? context_.normal(basis.column(j))
                 : std::move(normal_columns[subspace.get_num_cols() + j]);
             if (!coordinates_.insert(denominator_.normal(Vector(normal.begin(), normal.end())), {std::size_t(j)}))
                 throw std::invalid_argument("Composition input is not a basis modulo the supplied subspace");
@@ -180,6 +186,17 @@ public:
         if (!coordinates_.normal(denominator_.normal(std::move(normalized_coefficients)), &result).empty())
             throw std::invalid_argument("Composition lies outside the supplied quotient span");
         return result;
+    }
+
+    // Share the relation traversal across a bounded batch of raw products.
+    void coordinates_for_maps(std::vector<Vector>& maps, int threads) const {
+        vec<vec<std::ptrdiff_t>> columns(maps.size());
+        for (std::size_t j = 0; j < maps.size(); ++j)
+            columns[j].assign(maps[j].begin(), maps[j].end());
+        context_.normalize_columns(columns, threads);
+        parallel_for(maps.size(), threads, [&](std::size_t j) {
+            maps[j] = coordinates(Vector(columns[j].begin(), columns[j].end()));
+        });
     }
 
     bool contains(Vector normalized_coefficients) const {
@@ -327,6 +344,8 @@ budgeted_composition_generators(
             const auto& grade = relation_degrees[relation];
             auto found = reducers.find(grade);
             if (found == reducers.end()) {
+                if constexpr (large_dataset_reductions)
+                    if (reducers.size() >= large_dataset_reducer_cache_grades) reducers.clear();
                 auto prepared_relations = prepare_target_relation_reducers(shifted ? target : source, vec<Degree>{grade});
                 found = reducers.emplace(grade, std::move(prepared_relations.begin()->second)).first;
             }
@@ -436,12 +455,27 @@ budgeted_composition_generators(
                     for (auto entry = a_first; entry != a_last; ++entry) summand.push_back(*entry % generators);
                     Column_traits<std::vector<Index>, Index>::add_to(summand, column);
                 }
-                if (!column.empty()) coordinates(side_threads, left).append_normal_column(c, std::move(column), coefficients);
+                if constexpr (large_dataset_reductions) {
+                    for (auto row : column) coefficients.push_back(c * generators + row);
+                } else if (!column.empty())
+                    coordinates(side_threads, left).append_normal_column(c, std::move(column), coefficients);
             }
-            result = coefficients.empty() ? Vector{} : coordinates(side_threads, left).coordinates(std::move(coefficients));
+            if constexpr (large_dataset_reductions) result = std::move(coefficients);
+            else result = coefficients.empty() ? Vector{} : coordinates(side_threads, left).coordinates(std::move(coefficients));
             return 1;
         };
         struct ActionResult { Vector entries; int state = 0; };
+        auto normalize_actions = [&](std::vector<ActionResult>& results) {
+            if constexpr (large_dataset_reductions) {
+                if (std::none_of(results.begin(), results.end(), [](const auto& result) {
+                        return !result.entries.empty();
+                    })) return;
+                std::vector<Vector> maps(results.size());
+                for (std::size_t j = 0; j < results.size(); ++j) maps[j] = std::move(results[j].entries);
+                coordinates(side_threads, left).coordinates_for_maps(maps, side_threads);
+                for (std::size_t j = 0; j < results.size(); ++j) results[j].entries = std::move(maps[j]);
+            }
+        };
         auto action = [&](std::size_t e, const Column& q, const Support& q_support, bool orbit) {
             ActionResult result;
             result.state = left ? product(end.column(e), q, q_support.columns, result.entries, orbit)
@@ -468,6 +502,7 @@ budgeted_composition_generators(
                 parallel_for(count, count < 8 ? 1 : side_threads, [&](std::size_t j) {
                     results[j] = action(actions[first + j], seed, seed_support, orbit);
                 });
+                normalize_actions(results);
                 // Budgets count every evaluated product, including a bounded
                 // final batch that fills the span. Pivot updates stay ordered.
                 visits += count;
@@ -610,6 +645,7 @@ budgeted_composition_generators(
                     const auto [e, q] = lowering_jobs[j];
                     results[j] = action(e, basis.column(q), basis_support[q], false);
                 });
+                normalize_actions(results);
                 for (auto& result : results) {
                     record_action(result, false);
                     if (result.state == 1) span.insert(std::move(result.entries));

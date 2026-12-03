@@ -202,9 +202,15 @@ template<class Matrix>
 class MapCoefficientContext {
     using Index = matrix_index_t<Matrix>;
     using Degree = typename Matrix::degree_type;
-    struct Reducers { std::once_flag once; std::map<Degree, SparseMatrix<Index>> bases; };
+    struct Reducers {
+        std::once_flag once;
+        std::map<Degree, SparseMatrix<Index>> bases;
+        std::mutex mutex;
+        std::map<Degree, std::shared_ptr<const RelationReduction<Index>>> recent;
+    };
     vec<Degree> degrees_;
     Matrix target_;
+    vec<Degree> relation_degrees_;
     std::ptrdiff_t rows_;
     int threads_;
     std::shared_ptr<Reducers> relations_ = std::make_shared<Reducers>();
@@ -217,10 +223,28 @@ class MapCoefficientContext {
         return relations_->bases.at(degrees_.at(column));
     }
 
+    std::shared_ptr<const RelationReduction<Index>> bounded_reducer_at(std::size_t column) const {
+        const auto& grade = degrees_.at(column);
+        {
+            std::lock_guard<std::mutex> lock(relations_->mutex);
+            const auto found = relations_->recent.find(grade);
+            if (found != relations_->recent.end()) return found->second;
+        }
+        // Build outside the lock. A reader keeps its reducer alive across eviction.
+        auto reducer = std::make_shared<RelationReduction<Index>>(target_.get_num_rows());
+        for (Index j = 0; j < target_.get_num_cols(); ++j)
+            if (Degree_traits<Degree>::smaller_equal(relation_degrees_[j], grade))
+                reducer->push(target_.get_col(j));
+        std::lock_guard<std::mutex> lock(relations_->mutex);
+        if (relations_->recent.size() >= large_dataset_reducer_cache_grades) relations_->recent.clear();
+        return relations_->recent.emplace(grade, std::move(reducer)).first->second;
+    }
+
 public:
     MapCoefficientContext(const Matrix& source, const Matrix& target, int threads = 1)
         : degrees_(geometric_row_degrees(source)), target_(target),
           rows_(target.get_num_rows()), threads_(threads) {
+        if constexpr (large_dataset_reductions) relation_degrees_ = geometric_col_degrees(target_);
         if (rows_ && degrees_.size() > std::size_t(std::numeric_limits<std::ptrdiff_t>::max() / rows_))
             throw std::overflow_error("Flattened map coordinates exceed ptrdiff_t");
     }
@@ -229,14 +253,19 @@ public:
 
     template<class Output>
     void append_normal_column(std::size_t column, vec<Index> entries, Output& output) const {
-        const auto& reducer = reducer_at(column);
-        const auto original = entries;
-        for (Index row : original) {
-            const auto pivot = reducer.pivots.find(row);
-            if (pivot != reducer.pivots.end())
-                Column_traits<vec<Index>, Index>::add_to(reducer.column(pivot->second), entries);
-        }
-        for (Index row : entries) output.push_back(std::ptrdiff_t(column) * rows_ + row);
+        auto reduce = [&](const auto& reducer) {
+            const auto original = entries;
+            for (Index row : original) {
+                const auto pivot = reducer.pivots.find(row);
+                if (pivot != reducer.pivots.end())
+                    Column_traits<vec<Index>, Index>::add_to(reducer.column(pivot->second), entries);
+            }
+            for (Index row : entries) output.push_back(std::ptrdiff_t(column) * rows_ + row);
+        };
+        if constexpr (large_dataset_reductions) {
+            for (Index row : bounded_reducer_at(column)->normal_form(std::move(entries)))
+                output.push_back(std::ptrdiff_t(column) * rows_ + row);
+        } else reduce(reducer_at(column));
     }
 
     template<class Entries>
@@ -435,7 +464,19 @@ std::vector<std::size_t> independent_matrix_family_indices_modulo_target_relatio
     const auto rows = target_relations.get_num_rows();
     if (rows && source_degrees.size() > std::size_t(std::numeric_limits<std::ptrdiff_t>::max() / rows))
         throw std::overflow_error("Flattened map coordinates exceed ptrdiff_t");
-    const auto reducers = prepare_target_relation_reducers(target_relations, source_degrees, threads);
+    const auto reducers = [&] {
+        if constexpr (large_dataset_reductions)
+            return std::map<typename Matrix::degree_type, SparseMatrix<matrix_index_t<Matrix>>>{};
+        else return prepare_target_relation_reducers(target_relations, source_degrees, threads);
+    }();
+    // A free source supplies the common grades for the existing streaming normalizer.
+    const auto streaming_context = [&] {
+        if constexpr (large_dataset_reductions) {
+            auto source = empty_matrix_like(target_relations, 0, source_degrees.size());
+            set_geometric_degrees(source, {}, source_degrees);
+            return std::optional<MapCoefficientContext<Matrix>>(std::in_place, source, target_relations, threads);
+        } else return std::optional<MapCoefficientContext<Matrix>>{};
+    }();
     CompositionCoefficientBasis span;
     std::vector<std::size_t> selected;
     constexpr std::size_t batch_size = 32;
@@ -449,11 +490,19 @@ std::vector<std::size_t> independent_matrix_family_indices_modulo_target_relatio
                     map.get_num_rows() != rows ||
                     geometric_row_degrees(map) != geometric_row_degrees(target_relations))
                 throw std::invalid_argument("Map families require common source grades and target coordinates"));
-            normalize_map_modulo_target_relations(map, reducers);
+            if constexpr (!large_dataset_reductions) normalize_map_modulo_target_relations(map, reducers);
             for (std::ptrdiff_t c = 0; c < map.get_num_cols(); ++c)
                 for (auto row : map.column(c))
                     columns[i].push_back(std::size_t(c) * rows + row);
         });
+        if constexpr (large_dataset_reductions) {
+            vec<vec<std::ptrdiff_t>> normal_columns(columns.size());
+            for (std::size_t i = 0; i < columns.size(); ++i)
+                normal_columns[i].assign(columns[i].begin(), columns[i].end());
+            streaming_context->normalize_columns(normal_columns, workers);
+            for (std::size_t i = 0; i < columns.size(); ++i)
+                columns[i].assign(normal_columns[i].begin(), normal_columns[i].end());
+        }
         // Independence is sequential to preserve representatives across batches.
         for (std::size_t i = 0; i < size; ++i)
             if (span.insert(std::move(columns[i]))) selected.push_back(begin + i);
